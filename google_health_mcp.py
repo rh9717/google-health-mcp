@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -34,6 +35,10 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+
+from report import metrics
+from report.render import render_html
+from report.web import with_report
 
 # ─────────────────────────── CONFIG (confirm these) ──────────────────────────
 API_BASE = os.environ.get("HEALTH_API_BASE", "https://health.googleapis.com/v4")
@@ -336,6 +341,65 @@ def get_workouts(days: int = 14) -> str:
     return json.dumps(_points("exercise", days), indent=2)
 
 
+# ── Daily report (shared by the /report page and the get_daily_report tool) ──
+REPORT_WINDOW_DAYS = 30
+REPORT_CACHE_SECONDS = 300          # opening the page twice within 5 min reuses the data
+_report_cache: dict[int, tuple[float, dict]] = {}
+_report_lock = threading.Lock()
+
+
+def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
+    """Fetch everything the report needs and compute it (cached for a few minutes)."""
+    with _report_lock:
+        hit = _report_cache.get(window_days)
+        if hit and time.time() - hit[0] < REPORT_CACHE_SECONDS:
+            return hit[1]
+        today = _today()
+        hrv_days = window_days + metrics.HRV_RANGE_DAYS + metrics.HRV_BASELINE_DAYS
+        raw: dict[str, Any] = {}
+        for key, data_type, days in (("sleep", "sleep", window_days + 1),
+                                     ("hrv", "daily-heart-rate-variability", hrv_days),
+                                     ("rhr", "daily-resting-heart-rate", window_days),
+                                     ("rr", "daily-respiratory-rate", window_days),
+                                     ("temp", "daily-sleep-temperature-derivations", window_days),
+                                     ("spo2", "daily-oxygen-saturation", window_days)):
+            try:
+                raw[key] = _points(data_type, days)
+            except Exception as exc:          # one missing type must not break the report
+                print(f"report: {data_type} failed: {exc!r}", flush=True)
+                raw[key] = []
+        try:
+            raw["steps"] = _daily_rollup("steps", today - dt.timedelta(days=window_days), today + dt.timedelta(days=1))
+        except Exception as exc:
+            print(f"report: steps failed: {exc!r}", flush=True)
+            raw["steps"] = []
+        rep = metrics.build_report(raw, today, window_days)
+        _report_cache[window_days] = (time.time(), rep)
+        return rep
+
+
+def report_page_html() -> str:
+    return render_html(_report())
+
+
+@mcp.tool()
+def get_daily_report(days: int = REPORT_WINDOW_DAYS) -> str:
+    """The daily health report as numbers: last night (duration, efficiency, bed/wake time,
+    stages, morning time awake in bed, awakenings, Open Wearables sleep score), HRV 7-day
+    baseline vs personal normal range, HRV resilience, sleep regularity (SRI), social
+    jetlag, steps, rule-based flags, and the last 7 days of each series. Same numbers as
+    the report web page (/report next to /mcp in the connector URL). days: 7 to 60."""
+    days = max(7, min(int(days), 60))
+    rep = _report(days)
+    out = {k: rep[k] for k in ("generated_for", "coverage", "hrv_status", "resilience", "summary", "flags", "constants")}
+    if rep["last_night"]:
+        out["last_night"] = {k: v for k, v in rep["last_night"].items() if k != "stages"}
+    out["last_7_nights"] = [{k: r[k] for k in ("date", "bed", "up", "tst_h", "eff", "awake", "tail", "deep", "rem", "hrv", "rhr")}
+                            | {"score": r["score"].get("overall")} for r in rep["nights"][-7:]]
+    out["last_7_days"] = {k: v[-7:] for k, v in rep["series"].items()}
+    return json.dumps(out, ensure_ascii=False, default=str)
+
+
 if __name__ == "__main__":
     import uvicorn
 
@@ -344,9 +408,10 @@ if __name__ == "__main__":
     # Bind host/port explicitly via uvicorn rather than through FastMCP settings,
     # so it works the same across mcp versions. streamable_http_app() carries the
     # stateless_http / json_response settings set on the FastMCP instance above.
-    # The endpoint is only reachable at /<MCP_PATH_SECRET>/mcp (see guard.py).
+    # The endpoint is only reachable at /<MCP_PATH_SECRET>/mcp (see guard.py); the report
+    # page sits behind the same guard at /<MCP_PATH_SECRET>/report.
     uvicorn.run(
-        secret_path_guard(mcp.streamable_http_app(), load_secret()),
+        secret_path_guard(with_report(mcp.streamable_http_app(), report_page_html), load_secret()),
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
     )
