@@ -1,2 +1,4 @@
 .venv/
 client_secret.json
+env.yaml
+__pycache__/

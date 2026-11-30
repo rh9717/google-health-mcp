@@ -1,0 +1,8 @@
+# Files never uploaded to Cloud Build by `gcloud run deploy --source .`
+.git/
+.gitignore
+.venv/
+__pycache__/
+tests/
+client_secret.json
+env.yaml

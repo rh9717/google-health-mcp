@@ -201,11 +201,14 @@ def get_workouts(days: int = 14) -> str:
 if __name__ == "__main__":
     import uvicorn
 
+    from guard import load_secret, secret_path_guard
+
     # Bind host/port explicitly via uvicorn rather than through FastMCP settings,
     # so it works the same across mcp versions. streamable_http_app() carries the
     # stateless_http / json_response settings set on the FastMCP instance above.
+    # The endpoint is only reachable at /<MCP_PATH_SECRET>/mcp (see guard.py).
     uvicorn.run(
-        mcp.streamable_http_app(),
+        secret_path_guard(mcp.streamable_http_app(), load_secret()),
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
     )
