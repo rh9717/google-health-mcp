@@ -97,3 +97,11 @@ gcloud run services update google-health-mcp --region us-central1 --env-vars-fil
 ```
 
 密钥会保留，所以 connector 网址不变，Claude 那边不用改。
+
+---
+
+## 后续计划（正式版）
+
+- [ ] **开放全部只读权限**：除了现在这 4 个，再加上 Google Health API 的其他 `.readonly` scope（如 mindfulness、symptoms、reproductive health 等）。做法：在 Data access 里勾选，同步修改 `google_health_mcp.py` 和 `get_refresh_token.py` 里的 `SCOPES`，再重新执行 C 节和 `gcloud run services update`。
+- [ ] **把"网址密钥"升级为完整的 OAuth 登录**：开放更多敏感数据之前优先完成。
+- [ ] **解决每 7 天重新授权的问题**。
