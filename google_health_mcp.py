@@ -105,6 +105,9 @@ def _extract(body: dict) -> tuple[list, str | None]:
     for key in LIST_KEYS:
         if key in body:
             return body[key], body.get("nextPageToken")
+    # An empty result comes back as {} (proto3 JSON omits empty lists) -> no data.
+    if not body:
+        return [], None
     return [body], body.get("nextPageToken")  # unknown shape -> surface it
 
 
@@ -118,7 +121,10 @@ def _get(path: str, params: dict[str, Any]) -> list[dict]:
                 if resp.status_code in (429, 504):
                     time.sleep(2 ** attempt)
                     continue
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    # Surface Google's error body (e.g. INVALID_DATA_POINT_FILTER),
+                    # not just the bare status line.
+                    raise RuntimeError(f"{resp.status_code} on {path}: {resp.text}")
                 break
             else:
                 raise RuntimeError(f"Persistent rate limiting on {path}")
@@ -138,7 +144,10 @@ def _filter_field(data_type: str) -> str:
         return f"{u}.date"                     # Daily record type
     if data_type in SAMPLE_TYPES:
         return f"{u}.sample_time.civil_time"    # Sample record type
-    return f"{u}.interval.civil_start_time"     # Interval + session (exercise, sleep)
+    if data_type == "sleep":
+        # Sleep does NOT support civil_start_time; only end_time / civil_end_time.
+        return f"{u}.interval.civil_end_time"
+    return f"{u}.interval.civil_start_time"     # Interval + session (exercise)
 
 
 def _points(data_type: str, days: int) -> list[dict]:
