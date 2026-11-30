@@ -52,6 +52,10 @@ SAMPLE_TYPES = {
     "heart-rate", "heart-rate-variability", "oxygen-saturation", "blood-glucose",
     "core-body-temperature", "respiratory-rate-sleep-summary", "weight", "body-fat",
 }
+# Data types that do NOT support list(); Google only allows rollUp / dailyRollUp
+# for them ("List is not supported for data type total-calories"). They are read
+# per civil day via dailyRollUp, whose range is capped per type (in days).
+DAILY_ROLLUP_TYPES = {"total-calories": 14}
 # Response envelope key varies by endpoint; grab the first list-shaped field.
 LIST_KEYS = ("dataPoints", "dailyRollupDataPoints", "rollupDataPoints", "sessions")
 # ──────────────────────────────────────────────────────────────────────────────
@@ -111,13 +115,20 @@ def _extract(body: dict) -> tuple[list, str | None]:
     return [body], body.get("nextPageToken")  # unknown shape -> surface it
 
 
-def _get(path: str, params: dict[str, Any]) -> list[dict]:
+def _fetch_all(method: str, path: str, *, params: dict[str, Any] | None = None,
+               body: dict[str, Any] | None = None) -> list[dict]:
+    """GET (query params) or POST (JSON body) with pagination + backoff.
+    The page token goes wherever the request's other fields live."""
     out: list[dict] = []
-    params = dict(params)
+    params = dict(params or {})
+    body = dict(body) if body is not None else None
     with _client() as client:
         while True:
             for attempt in range(5):
-                resp = client.get(path, params=params)
+                if method == "POST":
+                    resp = client.post(path, params=params, json=body)
+                else:
+                    resp = client.get(path, params=params)
                 if resp.status_code in (429, 504):
                     time.sleep(2 ** attempt)
                     continue
@@ -132,7 +143,14 @@ def _get(path: str, params: dict[str, Any]) -> list[dict]:
             out.extend(items)
             if not next_token:
                 return out
-            params["pageToken"] = next_token
+            if body is not None:
+                body["pageToken"] = next_token
+            else:
+                params["pageToken"] = next_token
+
+
+def _get(path: str, params: dict[str, Any]) -> list[dict]:
+    return _fetch_all("GET", path, params=params)
 
 
 # ── filter construction (AIP-160) ─────────────────────────────────────────────
@@ -150,8 +168,37 @@ def _filter_field(data_type: str) -> str:
     return f"{u}.interval.civil_start_time"     # Interval + session (exercise)
 
 
+def _civil_date(d: dt.date) -> dict:
+    """CivilDateTime with the time omitted (= midnight at the start of that day)."""
+    return {"date": {"year": d.year, "month": d.month, "day": d.day}}
+
+
+def _daily_rollup(data_type: str, start: dt.date, end: dt.date) -> list[dict]:
+    """One rolled-up value per civil day in [start, end), via dailyRollUp.
+    Splits the range into chunks no longer than the type's maximum range."""
+    max_days = DAILY_ROLLUP_TYPES.get(data_type, 90)
+    out: list[dict] = []
+    chunk_start = start
+    while chunk_start < end:
+        chunk_end = min(chunk_start + dt.timedelta(days=max_days), end)
+        out.extend(_fetch_all(
+            "POST",
+            f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
+            body={
+                "range": {"start": _civil_date(chunk_start), "end": _civil_date(chunk_end)},
+                "windowSizeDays": 1,
+            },
+        ))
+        chunk_start = chunk_end
+    return out
+
+
 def _points(data_type: str, days: int) -> list[dict]:
     today = dt.datetime.now(dt.timezone.utc).date()
+    if data_type in DAILY_ROLLUP_TYPES:
+        # Same window as the list() path below: last N days, today included.
+        return _daily_rollup(data_type, today - dt.timedelta(days=days),
+                             today + dt.timedelta(days=1))
     start = (today - dt.timedelta(days=days)).isoformat()
     end = (today + dt.timedelta(days=1)).isoformat()          # exclusive; includes today
     field = _filter_field(data_type)
@@ -175,10 +222,16 @@ def get_data_points(data_type: str, days: int = 7) -> str:
 
 @mcp.tool()
 def get_daily_activity(days: int = 7) -> str:
-    """Steps, distance, active minutes and total calories per day, last N days."""
+    """Steps, distance, active minutes and total calories per day, last N days.
+    If one data type fails, its entry is {"error": "..."} and the others still return."""
+    result: dict[str, Any] = {}
+    for name in ("steps", "distance", "active-minutes", "total-calories"):
+        try:
+            result[name] = _points(name, days)
+        except Exception as exc:  # report per type instead of failing the whole tool
+            result[name] = {"error": str(exc)}
     return json.dumps(
-        {name: _points(name, days)
-         for name in ("steps", "distance", "active-minutes", "total-calories")},
+        result,
         indent=2,
     )
 
