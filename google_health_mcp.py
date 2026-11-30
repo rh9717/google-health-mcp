@@ -27,6 +27,7 @@ import json
 import os
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from google.auth.transport.requests import Request
@@ -36,6 +37,10 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 # ─────────────────────────── CONFIG (confirm these) ──────────────────────────
 API_BASE = os.environ.get("HEALTH_API_BASE", "https://health.googleapis.com/v4")
+# The user's clock: decides where "today" starts and ends. Civil-time queries
+# (list filters, dailyRollUp) are already in the user's local time; this keeps
+# our own date arithmetic on the same clock instead of UTC.
+USER_TZ = ZoneInfo(os.environ.get("USER_TIMEZONE", "Australia/Sydney"))
 
 _SCOPE_PREFIX = "https://www.googleapis.com/auth/googlehealth"
 SCOPES = [
@@ -53,9 +58,17 @@ SAMPLE_TYPES = {
     "core-body-temperature", "respiratory-rate-sleep-summary", "weight", "body-fat",
 }
 # Data types that do NOT support list(); Google only allows rollUp / dailyRollUp
-# for them ("List is not supported for data type total-calories"). They are read
-# per civil day via dailyRollUp, whose range is capped per type (in days).
-DAILY_ROLLUP_TYPES = {"total-calories": 14}
+# for them ("List is not supported for data type total-calories").
+LIST_UNSUPPORTED = {"total-calories"}
+# rollUp / dailyRollUp cap the range per request for some types (in days);
+# every other type allows 90.
+ROLLUP_MAX_DAYS = {
+    "total-calories": 14, "active-minutes": 14,
+    "heart-rate": 14, "calories-in-heart-rate-zone": 14,
+}
+# rollUp and dailyRollUp return values computed from data RECONCILED across all
+# sources (phone + band are not double counted), whereas list() returns each
+# source's raw points. So totals come from rollups, not from summing list().
 # Response envelope key varies by endpoint; grab the first list-shaped field.
 LIST_KEYS = ("dataPoints", "dailyRollupDataPoints", "rollupDataPoints", "sessions")
 # ──────────────────────────────────────────────────────────────────────────────
@@ -176,7 +189,7 @@ def _civil_date(d: dt.date) -> dict:
 def _daily_rollup(data_type: str, start: dt.date, end: dt.date) -> list[dict]:
     """One rolled-up value per civil day in [start, end), via dailyRollUp.
     Splits the range into chunks no longer than the type's maximum range."""
-    max_days = DAILY_ROLLUP_TYPES.get(data_type, 90)
+    max_days = ROLLUP_MAX_DAYS.get(data_type, 90)
     out: list[dict] = []
     chunk_start = start
     while chunk_start < end:
@@ -193,9 +206,45 @@ def _daily_rollup(data_type: str, start: dt.date, end: dt.date) -> list[dict]:
     return out
 
 
+def _today() -> dt.date:
+    """Today's date on the user's clock (not UTC)."""
+    return dt.datetime.now(USER_TZ).date()
+
+
+def _rfc3339(t: dt.datetime) -> str:
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _timeline(data_type: str, start: dt.datetime, end: dt.datetime,
+              window_minutes: int) -> list[dict]:
+    """rollUp in fixed windows over [start, end) (aware datetimes), chunked to the
+    type's max range. Empty windows are dropped; times shown on the user's clock."""
+    max_span = dt.timedelta(days=ROLLUP_MAX_DAYS.get(data_type, 90))
+    out: list[dict] = []
+    chunk_start = start
+    while chunk_start < end:
+        chunk_end = min(chunk_start + max_span, end)
+        points = _fetch_all(
+            "POST",
+            f"/users/me/dataTypes/{data_type}/dataPoints:rollUp",
+            body={
+                "range": {"startTime": _rfc3339(chunk_start), "endTime": _rfc3339(chunk_end)},
+                "windowSize": f"{window_minutes * 60}s",
+            },
+        )
+        for p in points:
+            values = {k: v for k, v in p.items() if k not in ("startTime", "endTime")}
+            if not values:          # no data in this window
+                continue
+            local = dt.datetime.fromisoformat(p["startTime"].replace("Z", "+00:00")).astimezone(USER_TZ)
+            out.append({"start": local.strftime("%Y-%m-%d %H:%M"), **values})
+        chunk_start = chunk_end
+    return out
+
+
 def _points(data_type: str, days: int) -> list[dict]:
-    today = dt.datetime.now(dt.timezone.utc).date()
-    if data_type in DAILY_ROLLUP_TYPES:
+    today = _today()
+    if data_type in LIST_UNSUPPORTED:
         # Same window as the list() path below: last N days, today included.
         return _daily_rollup(data_type, today - dt.timedelta(days=days),
                              today + dt.timedelta(days=1))
@@ -222,18 +271,45 @@ def get_data_points(data_type: str, days: int = 7) -> str:
 
 @mcp.tool()
 def get_daily_activity(days: int = 7) -> str:
-    """Steps, distance, active minutes and total calories per day, last N days.
+    """Daily totals of steps, distance, active minutes and total calories, last N
+    days (today included, so far). One value per day, reconciled across all
+    sources (phone + band not double counted). Use get_activity_timeline for the
+    time of day, get_data_points for raw records.
     If one data type fails, its entry is {"error": "..."} and the others still return."""
+    today = _today()
+    start, end = today - dt.timedelta(days=days), today + dt.timedelta(days=1)
     result: dict[str, Any] = {}
     for name in ("steps", "distance", "active-minutes", "total-calories"):
         try:
-            result[name] = _points(name, days)
+            result[name] = _daily_rollup(name, start, end)
         except Exception as exc:  # report per type instead of failing the whole tool
             result[name] = {"error": str(exc)}
     return json.dumps(
         result,
         indent=2,
     )
+
+
+@mcp.tool()
+def get_activity_timeline(days: int = 1, interval_minutes: int = 30) -> str:
+    """Steps and distance in fixed time windows (default 30 min) on the user's
+    clock, from midnight N-1 days ago up to now (days=1 means today so far).
+    Reconciled across all sources. Windows with no data are left out.
+    interval_minutes: 5 to 1440. days: 1 to 14."""
+    if not 5 <= interval_minutes <= 1440:
+        return json.dumps({"error": "interval_minutes must be between 5 and 1440"})
+    if not 1 <= days <= 14:
+        return json.dumps({"error": "days must be between 1 and 14"})
+    start_day = _today() - dt.timedelta(days=days - 1)
+    start = dt.datetime.combine(start_day, dt.time(0, 0), tzinfo=USER_TZ)
+    end = dt.datetime.now(USER_TZ)
+    result: dict[str, Any] = {"timezone": str(USER_TZ), "interval_minutes": interval_minutes}
+    for name in ("steps", "distance"):
+        try:
+            result[name] = _timeline(name, start, end, interval_minutes)
+        except Exception as exc:
+            result[name] = {"error": str(exc)}
+    return json.dumps(result)   # compact: windows add up quickly
 
 
 @mcp.tool()
