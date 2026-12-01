@@ -12,7 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import statistics as st
 
-from .metrics import ILL_TEMP_C, SLEEP_TARGET_H, STEP_GOAL, fmt_dur
+from .metrics import ILL_TEMP_C, LOW_STEPS_NO_DEVICE, SLEEP_TARGET_H, STEP_GOAL, fmt_dur
 
 MIN_POINTS = 3            # fewer values in a 7-day window -> no average for it
 SAME = {"min": 10, "pct": 1.5, "bpm": 1.0, "ms": 1.5, "rr": 0.3, "temp": 0.15, "steps": 500, "vo2": 0.5}
@@ -226,19 +226,20 @@ def build(rep: dict) -> dict[str, dict[str, str]]:
     steps = ser["steps"]
     today_d = _d(rep["generated_for"])
     past = [[d, v] for d, v in steps if _d(d) < today_d]
+    worn = [[d, v] for d, v in past if v >= LOW_STEPS_NO_DEVICE]   # days the phone/band was carried
     if td.get("steps") is not None:
         out["today"] = {
             "today": (f"今天到现在走了 {round(td['steps']):,} 步，" +
                       ("已经达成 1 万步目标。" if td["remaining"] == 0 else f"离 1 万步还差 {round(td['remaining']):,} 步。")),
-            "trend": _trend("每日步数", *_windows(past, today_d - dt.timedelta(days=1)), lambda v: f"{round(v):,} 步", "steps", "good"),
+            "trend": _trend("每日步数（不含没带设备的日子）", *_windows(worn, today_d - dt.timedelta(days=1)), lambda v: f"{round(v):,} 步", "steps", "good"),
             "watch": (f"还差 {round(td['remaining']):,} 步：按健走每分钟 100–120 步估算，大约还要走 "
                       f"{fmt_dur(td['remaining'] / 120)}–{fmt_dur(td['remaining'] / 100)}。" if td["remaining"] > 0 else NOTHING),
         }
     if past:
         yd, yv = past[-1]
-        cur, _ = _windows(past, _d(yd))
+        cur, _ = _windows(worn, _d(yd))
         streak = 0
-        for _, v in reversed(past):
+        for _, v in reversed(worn):
             if v >= STEP_GOAL:
                 break
             streak += 1
@@ -247,10 +248,10 @@ def build(rep: dict) -> dict[str, dict[str, str]]:
         if nodev:
             watch.append(f"{'、'.join(_md(d) for d in nodev)} 不到 500 步，多半是没带手机和手环")
         if streak >= 3:
-            watch.append(f"已经连续 {streak} 天没到 1 万步")
+            watch.append(f"带着设备的日子里，已经连续 {streak} 天没到 1 万步")
         out["steps"] = {
             "today": f"{_md(yd)} 走了 {round(yv):,} 步，" + ("达到 1 万步目标。" if yv >= STEP_GOAL else f"离目标差 {round(STEP_GOAL - yv):,} 步。"),
-            "trend": _trend("每日步数", *_windows(past, _d(yd)), lambda v: f"{round(v):,} 步", "steps", "good")
+            "trend": _trend("每日步数（不含没带设备的日子）", *_windows(worn, _d(yd)), lambda v: f"{round(v):,} 步", "steps", "good")
                      + f"最近 7 天有 {sum(v >= STEP_GOAL for v in cur)} 天达到 1 万步。",
             "watch": "；".join(watch) + "。" if watch else NOTHING,
         }
