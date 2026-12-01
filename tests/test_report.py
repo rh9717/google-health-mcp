@@ -148,6 +148,7 @@ class DisplayRules(unittest.TestCase):
         tl = [{"start": "2026-12-14 08:00", "steps": {"countSum": "1200"}},
               {"start": "2026-12-14 08:30", "steps": {"countSum": "800"}}]
         self.assertEqual(metrics.cumulative_steps(tl), [["08:00", 1200], ["08:30", 2000]])
+        self.assertEqual(metrics.cumulative_steps(tl[::-1]), [["08:00", 1200], ["08:30", 2000]])   # API order is newest first
 
     def test_page_follows_display_rules(self):
         raw = ReportAndPage().raw()

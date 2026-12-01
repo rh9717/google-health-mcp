@@ -155,7 +155,8 @@ def sleep_heart_rate(samples: list[tuple[dt.datetime, float]], start: dt.datetim
 def cumulative_steps(timeline: list[dict]) -> list[list]:
     """Today's 30-minute step windows -> [["HH:MM", running total], ...]."""
     out, total = [], 0.0
-    for w in timeline:
+    # rollUp returns the newest window first; accumulate in time order.
+    for w in sorted(timeline, key=lambda w: w.get("start", "")):
         v = (w.get("steps") or {}).get("countSum")
         if v is None or "start" not in w:
             continue
