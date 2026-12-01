@@ -61,13 +61,16 @@ def write_env_file(client_id: str, client_secret: str, refresh_token: str) -> No
     Keeps an existing MCP_PATH_SECRET (so the connector URL stays the same on
     re-auth); generates one on first run. env.yaml is gitignored + gcloudignored."""
     path = Path(__file__).resolve().parent / "env.yaml"
-    secret = None
+    # Keep every existing setting (MCP_PATH_SECRET, INSIGHTS_BUCKET, ...): `--env-vars-file`
+    # REPLACES all of the service's variables, so anything missing here would be wiped.
+    existing: dict[str, str] = {}
     if path.exists():
         for line in path.read_text().splitlines():
-            if line.startswith("MCP_PATH_SECRET:"):
-                secret = json.loads(line.split(":", 1)[1].strip())
-    secret = secret or secrets.token_urlsafe(32)
-    values = {
+            if ":" in line:
+                k, v = line.split(":", 1)
+                existing[k.strip()] = json.loads(v.strip())
+    secret = existing.get("MCP_PATH_SECRET") or secrets.token_urlsafe(32)
+    values = existing | {
         "GOOGLE_CLIENT_ID": client_id,
         "GOOGLE_CLIENT_SECRET": client_secret,
         "GOOGLE_REFRESH_TOKEN": refresh_token,

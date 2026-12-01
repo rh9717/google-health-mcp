@@ -36,9 +36,13 @@ from google.oauth2.credentials import Credentials
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from report import metrics
+from report import facts as facts_mod
 from report import insights
+from report import metrics
+from report import prompts
+from report import validate
 from report.render import render_html
+from report.store import GCSStore, MemoryStore
 from report.web import with_report
 
 # ─────────────────────────── CONFIG (confirm these) ──────────────────────────
@@ -93,6 +97,7 @@ mcp = FastMCP(
     stateless_http=True,
     json_response=True,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    instructions=prompts.SERVER_INSTRUCTIONS,
 )
 
 
@@ -434,8 +439,103 @@ def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
         return rep
 
 
+# ── AI insights: facts -> draft -> checks -> review -> save (see report/prompts.py) ──
+# Saved insights and the facts they were written from live in a private Cloud Storage
+# bucket (INSIGHTS_BUCKET). Without a bucket, an in-memory store keeps the feature usable
+# until the instance restarts.
+_STORE = GCSStore(os.environ["INSIGHTS_BUCKET"]) if os.environ.get("INSIGHTS_BUCKET") else MemoryStore()
+
+
+def _snapshot_name(version: str) -> str:
+    return f"facts/{version}.json"
+
+
+def _load_json(name: str) -> dict | None:
+    try:
+        raw = _STORE.get(name)
+    except Exception as exc:  # storage outage must not break the page
+        print(f"insights: read {name} failed: {exc!r}", flush=True)
+        return None
+    return json.loads(raw) if raw else None
+
+
+def _payload(payload: str | dict) -> dict:
+    return json.loads(payload) if isinstance(payload, str) else payload
+
+
+@mcp.tool()
+def get_insight_facts() -> str:
+    """Facts for writing the report page's AI insights: for every section the numbers the
+    writer may use (fact lines made by code), the rule-based template, and version hashes;
+    plus what changed since yesterday (new / resolved / persisting), the writer rules and
+    the review rubric. Pass data_version back unchanged in check_insights / save_insights."""
+    fx = facts_mod.build(_report())
+    _STORE.put(_snapshot_name(fx["data_version"]), json.dumps(fx, ensure_ascii=False).encode())
+    return json.dumps(fx | {"writer_rules": prompts.WRITER_RULES, "review_rubric": prompts.REVIEW_RUBRIC},
+                      ensure_ascii=False, default=str)
+
+
+def _check(payload: dict) -> tuple[dict | None, dict]:
+    fx = _load_json(_snapshot_name(str(payload.get("data_version"))))
+    if fx is None:
+        return None, {"errors": {"_": ["facts snapshot not found: call get_insight_facts again"]}, "ok": []}
+    return fx, validate.check(payload, fx)
+
+
+@mcp.tool()
+def check_insights(payload: str) -> str:
+    """Code checks on a draft without saving it: known sections and parts, length limits,
+    every number present in that section's facts, no diagnosis wording. payload is the
+    JSON draft (see writer_rules)."""
+    _, result = _check(_payload(payload))
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+def save_insights(payload: str, review_notes: str = "") -> str:
+    """Save reviewed AI insights for today's report page. Runs the same code checks again;
+    sections that fail are left out (the page shows the template for them).
+    review_notes: the independent reviewer's verdict, kept with the insights."""
+    data = _payload(payload)
+    fx, result = _check(data)
+    if fx is None or "_" in result["errors"]:
+        return json.dumps({"saved": False} | result, ensure_ascii=False)
+    keep = set(result["ok"])
+    now = dt.datetime.now(USER_TZ)
+    doc = {
+        "saved_at": now.replace(tzinfo=None).isoformat(timespec="seconds"),
+        "generated_for": fx["generated_for"], "data_version": fx["data_version"],
+        "section_versions": {k: fx["sections"][k]["version"] for k in keep},
+        "top": data.get("top") if "top" in keep else None,
+        "sections": {k: v for k, v in (data.get("sections") or {}).items() if k in keep},
+        "rejected": result["errors"], "review_notes": review_notes[:4000],
+    }
+    body = json.dumps(doc, ensure_ascii=False).encode()
+    day = fx["generated_for"]
+    _STORE.put(f"insights/{day}/{now:%H%M%S}.json", body)
+    _STORE.put(f"insights/{day}/latest.json", body)
+    return json.dumps({"saved": True, "saved_at": doc["saved_at"], "sections_saved": sorted(keep),
+                       "rejected": result["errors"]}, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_insights(date: str = "") -> str:
+    """The AI insights shown on the report page (latest save for the date, default today),
+    with the facts they were written from. Use this before answering a follow-up about
+    something the user read on the page."""
+    day = date or _today().isoformat()
+    doc = _load_json(f"insights/{day}/latest.json")
+    if not doc:
+        return json.dumps({"date": day, "insights": None, "note": "no AI insights saved for this date"}, ensure_ascii=False)
+    fx = _load_json(_snapshot_name(doc["data_version"]))
+    return json.dumps({"date": day, "insights": doc, "facts": fx and {k: v["facts"] for k, v in fx["sections"].items()}},
+                      ensure_ascii=False)
+
+
 def report_page_html() -> str:
-    return render_html(_report())
+    rep = _report()
+    ai = _load_json(f"insights/{rep['generated_for']}/latest.json")
+    return render_html(rep, ai)
 
 
 @mcp.tool()

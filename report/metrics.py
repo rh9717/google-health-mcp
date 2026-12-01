@@ -379,6 +379,11 @@ def period_summaries(nights: list[dict], rows: list[dict], ser: dict[str, dict],
     }
 
 
+def _changes(rows, series, today):
+    from . import changes            # imported here: changes.py imports this module
+    return changes.compute(rows, series, today)
+
+
 # ── report assembly ──────────────────────────────────────────────────────────
 def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30,
                  history_days: int = HISTORY_DAYS) -> dict:
@@ -436,6 +441,7 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30,
         "hrv_status_week_ago": hrv_status(hrv, last_date - dt.timedelta(days=7)) if last_date else None,
         "illness": illness_check(rhr, nrem, hrv, rr, temp, last_date) if last_date else None,
         "illness_prev": illness_check(rhr, nrem, hrv, rr, temp, last_date - dt.timedelta(days=1)) if last_date else None,
+        "changes": _changes(rows_all, {"hrv": hrv, "rhr": rhr, "nrem": nrem, "rr": rr, "temp": temp, "steps": steps}, today),
         "periods": period_summaries(nights_all, rows_all, {"hrv": hrv, "rhr": rhr, "nrem": nrem, "rr": rr, "temp": temp,
                                                            "steps": steps}, today),
         "resilience": resilience(hrv, last_date) if last_date else None,

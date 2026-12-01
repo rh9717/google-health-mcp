@@ -300,6 +300,23 @@ class ServerChain(unittest.TestCase):
         srv._today = lambda: TODAY
         srv._report_cache.clear()
 
+    def test_insight_round_trip(self):
+        fx = json.loads(self.srv.get_insight_facts())
+        self.assertIn("writer_rules", fx)
+        draft = {"data_version": fx["data_version"], "top": {"summary": "和最近一样，没有新变化。"},
+                 "sections": {"duration": {"today": "昨晚睡了 7小时15分钟。"}, "hrv": {"today": "HRV 99.9 ms"}}}
+        chk = json.loads(self.srv.check_insights(json.dumps(draft, ensure_ascii=False)))
+        self.assertIn("hrv", chk["errors"])
+        saved = json.loads(self.srv.save_insights(json.dumps(draft, ensure_ascii=False), "reviewer: ok"))
+        self.assertTrue(saved["saved"])
+        self.assertEqual(saved["sections_saved"], ["duration", "top"])
+        page = self.srv.report_page_html()
+        self.assertIn("昨晚睡了 7小时15分钟。", page)
+        got = json.loads(self.srv.get_insights())
+        self.assertEqual(got["insights"]["review_notes"], "reviewer: ok")
+        stale = json.loads(self.srv.save_insights(json.dumps(draft | {"data_version": "nope"})))
+        self.assertFalse(stale["saved"])
+
     def test_tools_and_page(self):
         rep = json.loads(self.srv.get_daily_report(30))
         self.assertEqual(rep["sleep_hr"]["min"], 51)
@@ -310,3 +327,71 @@ class ServerChain(unittest.TestCase):
         hr = json.loads(self.srv.get_sleep_heart_rate())
         self.assertEqual((hr["min"], hr["count"]), (51, 2))
         self.assertIn("睡眠最低心率", self.srv.report_page_html())
+
+
+class AIInsights(unittest.TestCase):
+    """Facts -> code checks -> save -> page, plus the change engine."""
+
+    def rep(self, short_last=False):
+        raw = ReportAndPage().raw()
+        if short_last:   # last 3 nights only 5 h -> a new 'short sleep streak'
+            raw["sleep"] = [night(d, 23.5, 5 if d > TODAY - dt.timedelta(days=3) else 7.5) for d in DAYS]
+        return metrics.build_report(raw, TODAY, 14)
+
+    def test_changes_new_and_persisting(self):
+        from report import changes
+        rep = self.rep(short_last=True)
+        new = {c["key"] for c in rep["changes"]["new"]}
+        self.assertIn("short_sleep_streak", new)
+        base = self.rep()["changes"]          # 9,000 steps every day -> only the step streak persists
+        self.assertEqual((base["new"], base["resolved"]), ([], []))
+        self.assertEqual([c["key"] for c in base["persisting"]], ["steps_below_goal"])
+
+    def test_facts_versions_follow_data(self):
+        from report import facts
+        a, b = facts.build(self.rep()), facts.build(self.rep(short_last=True))
+        self.assertNotEqual(a["sections"]["duration"]["version"], b["sections"]["duration"]["version"])
+        self.assertEqual(a["sections"]["steps"]["version"], b["sections"]["steps"]["version"])
+        self.assertIn("7小时15分钟", " ".join(a["sections"]["duration"]["facts"]))
+
+    def test_validate_numbers_length_wording(self):
+        from report import facts, validate
+        fx = facts.build(self.rep())
+        good = {"data_version": fx["data_version"], "top": {"summary": "和最近一样，没有新变化。"},
+                "sections": {"duration": {"today": "昨晚睡了 7小时15分钟，达到 7 小时目标。"}}}
+        self.assertEqual(validate.check(good, fx), {"errors": {}, "ok": ["duration", "top"]})
+        bad = {"data_version": fx["data_version"],
+               "sections": {"duration": {"today": "昨晚睡了 9小时47分钟。"},
+                            "hrv": {"watch": "你患有焦虑症。"},
+                            "steps": {"trend": "很长" * 60}}}
+        errs = validate.check(bad, fx)["errors"]
+        self.assertIn("47", errs["duration"][0])
+        self.assertIn("forbidden", errs["hrv"][0])
+        self.assertIn("limit", errs["steps"][0])
+        self.assertIn("_", validate.check({"data_version": "old"}, fx)["errors"])
+
+    def test_page_uses_ai_only_while_facts_unchanged(self):
+        from report import facts
+        from report.render import pick_insights
+        rep = self.rep()
+        fx = facts.build(rep)
+        ai = {"saved_at": "2026-12-14T08:31:00", "section_versions": {"duration": fx["sections"]["duration"]["version"],
+                                                                       "steps": "outdated"},
+              "sections": {"duration": {"today": "AI 写的时长洞察"}, "steps": {"today": "AI 写的步数"}}}
+        chosen = pick_insights(fx, ai)
+        self.assertEqual(chosen["duration"][1], "ai")
+        self.assertEqual(chosen["steps"][1], "stale")
+        self.assertEqual(chosen["hrv"][1], "template")
+        page = render_html(rep, ai)
+        self.assertIn("AI 写的时长洞察", page)
+        self.assertNotIn("AI 写的步数", page)
+        self.assertIn("AI 洞察更新于 08:31", page)
+        self.assertIn("今日重点", page)
+
+    def test_ai_text_is_escaped(self):
+        from report import facts
+        rep = self.rep()
+        fx = facts.build(rep)
+        ai = {"saved_at": "2026-12-14T08:31:00", "section_versions": {"duration": fx["sections"]["duration"]["version"]},
+              "sections": {"duration": {"today": "<script>alert(1)</script>"}}}
+        self.assertNotIn("<script>alert(1)", render_html(rep, ai))

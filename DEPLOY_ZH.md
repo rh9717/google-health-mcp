@@ -105,3 +105,25 @@ gcloud run services update google-health-mcp --region us-central1 --env-vars-fil
 - [ ] **开放全部只读权限**：除了现在这 4 个，再加上 Google Health API 的其他 `.readonly` scope（如 mindfulness、symptoms、reproductive health 等）。做法：在 Data access 里勾选，同步修改 `google_health_mcp.py` 和 `get_refresh_token.py` 里的 `SCOPES`，再重新执行 C 节和 `gcloud run services update`。
 - [ ] **把"网址密钥"升级为完整的 OAuth 登录**：开放更多敏感数据之前优先完成。
 - [ ] **解决每 7 天重新授权的问题**。
+
+
+## H. AI 洞察的存储桶（一次性设置）
+
+AI 写好的洞察存在你自己 Google Cloud 项目里的**私有**存储桶，不放 GitHub（这个仓库是公开的）。在 Cloud Shell 里运行：
+
+```bash
+BUCKET=health-insights-1049322940158
+gcloud storage buckets create gs://$BUCKET --location=us-central1 --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET \
+  --member=serviceAccount:1049322940158-compute@developer.gserviceaccount.com --role=roles/storage.objectAdmin
+gcloud run services update google-health-mcp --region us-central1 --update-env-vars INSIGHTS_BUCKET=$BUCKET
+echo "INSIGHTS_BUCKET: \"$BUCKET\"" >> ~/google-health-mcp/env.yaml
+```
+
+- 第 1 行：给存储桶起名（名字全球唯一，用项目编号做后缀）
+- 第 2 行：创建私有存储桶，`--public-access-prevention` 保证它不能被公开
+- 第 3 行：只允许服务器的服务账号读写这个桶
+- 第 4 行：告诉服务器桶的名字（`--update-env-vars` 只新增这一项，不动其他设置）
+- 第 5 行：把桶名也写进 env.yaml，这样每周重新授权时不会把它覆盖掉
+
+没有设置存储桶时，服务器会把洞察暂存在内存里，实例重启后就没了，所以要尽快设置。
