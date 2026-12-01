@@ -371,14 +371,36 @@ def _last_night_heart_rate(sleep_points: list[dict] | None = None) -> dict:
     if not nights:
         return {"error": "no main sleep in the last 2 days"}
     n = nights[-1]
-    raw = _heart_rate_between(n["start"], n["end"])
+    # A finished night never changes, so compute it once and keep it in the bucket:
+    # reading ~30k raw samples on every page view runs into Google's rate limit.
+    key = f"sleep_hr/{n['wake'].isoformat()}_{n['start']:%H%M}.json"
+    cached = _load_json(key)
+    if cached:
+        return cached
+    recent_fail = _HR_FAILED.get(key)
+    if recent_fail and time.time() - recent_fail < 600:
+        return {"error": "heart-rate data was rate limited a few minutes ago; will retry later"}
+    try:
+        raw = _heart_rate_between(n["start"], n["end"])
+    except RuntimeError as exc:
+        _HR_FAILED[key] = time.time()
+        return {"error": str(exc)[:300]}
     stats = metrics.sleep_heart_rate(metrics.heart_rate_samples(raw), n["start"], n["end"])
     out = {"night": n["wake"].isoformat(), "sleep_start": n["start"].strftime("%H:%M"),
            "sleep_end": n["end"].strftime("%H:%M"), "raw_points": len(raw)}
-    if stats:
-        return out | stats
-    return out | {"error": "no heart-rate samples inside the sleep window",
-                  "example_point": raw[0] if raw else None}
+    if not stats:
+        return out | {"error": "no heart-rate samples inside the sleep window",
+                      "example_point": raw[0] if raw else None}
+    out |= stats
+    if dt.datetime.now(dt.timezone.utc) - n["end"] > dt.timedelta(minutes=30):   # night is complete
+        try:
+            _STORE.put(key, json.dumps(out).encode())
+        except Exception as exc:
+            print(f"sleep_hr cache write failed: {exc!r}", flush=True)
+    return out
+
+
+_HR_FAILED: dict[str, float] = {}
 
 
 @mcp.tool()

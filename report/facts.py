@@ -94,8 +94,9 @@ def build(rep: dict) -> dict:
                      f"正常范围 {na(hs.get('range'))}；状态：{state}",
                      _series_line("HRV", _last(ser["hrv"], 7), lambda v: f"{v:g} ms")]
         shr = rep.get("sleep_hr") or {}
-        f["rhr"] += [f"静息心率（Fitbit 每日估算）{ln.get('rhr')} bpm；睡眠心率（非 REM 平均）{ln.get('nrem')} bpm；"
-                     f"睡眠最低心率 {shr.get('min')} bpm，睡着期间平均 {shr.get('avg')} bpm",
+        low = (f"睡眠最低心率 {shr['min']} bpm，睡着期间平均 {shr['avg']} bpm" if shr.get("min") is not None
+               else "睡眠最低心率暂时没读到（原始心率数据读取失败，稍后会重试）")
+        f["rhr"] += [f"静息心率（Fitbit 每日估算）{ln.get('rhr')} bpm；睡眠心率（非 REM 平均）{ln.get('nrem')} bpm；{low}",
                      _series_line("静息心率", _last(ser["rhr"], 7), lambda v: f"{v:g}"),
                      _series_line("睡眠心率", _last(ser.get("nrem", []), 7), lambda v: f"{v:g}")]
         f["hr3"] += f["rhr"][:1]
