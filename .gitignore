@@ -1,4 +1,22 @@
 .venv/
-client_secret.json
-env.yaml
 __pycache__/
+
+# ---- Secrets: never commit (the repo is public) ----
+client_secret*.json
+env.yaml
+env*.yaml
+*.env
+.env*
+token*.json
+credentials*.json
+service-account*.json
+*.pem
+*.key
+
+# ---- Personal health data / exports: never commit ----
+data/
+exports/
+*.sqlite
+*.db
+*.csv
+takeout*/

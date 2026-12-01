@@ -1,139 +1,130 @@
-# Google Health → Claude (remote MCP server, free hosting)
+# Fitbit Air × Claude：自己搭一个 AI 健康助理
 
-Lets Claude read your **Fitbit Air** metrics live, from **claude.ai on the web**,
-via the **Google Health API** (the successor to the retired Fitbit Web API).
-The server runs as a public HTTPS endpoint you add to Claude as a custom
-connector. These steps host it **free** on Google Cloud Run.
+> **English summary:** A self-hosted remote MCP server that lets Claude (web and mobile) read your Fitbit Air data through the Google Health API. It adds a daily health report page whose numbers are computed by code, and whose plain-language insights are written by one AI and checked by code plus a second, independent AI reviewer before they are published. It runs on Google Cloud Run for free or close to free. Your secrets stay in environment variables, and your health data stays in your own private bucket. Deploy guide: [DEPLOY_ZH.md](DEPLOY_ZH.md) (Chinese, maintained) and [DEPLOY_EN.md](DEPLOY_EN.md) (original English guide).
 
-    Fitbit Air ──BLE──▶ Google Health app (phone) ──sync──▶ Google Health API ──▶ this server ──▶ Claude (web)
+这是一个业余项目：把 **Fitbit Air 手环**的数据接到 **Claude**。手机和网页上都可以直接问"我最近睡得怎么样"，每天还会自动生成一份看得懂的健康日报。
 
-The Air only talks to the phone app, and the app syncs roughly every 15 minutes,
-so "live" means *as fresh as your last phone sync* — not this instant.
-
-## Files
-
-| File | Purpose |
-|------|---------|
-| `google_health_mcp.py` | the MCP server (Streamable HTTP, stateless, headless auth) |
-| `get_refresh_token.py`  | run once locally to mint your Google refresh token |
-| `requirements.txt`      | dependencies |
-| `Dockerfile`            | container image for Cloud Run |
-| `.dockerignore`         | keeps secrets/cruft out of the image |
+**不做医疗诊断。** 所有提示都只是健康参考，身体不舒服请去看医生。
 
 ---
 
-## Step 1 — Google Cloud project + OAuth client
+## 它能做什么
 
-Exact steps (they change): https://developers.google.com/health/setup and
-https://developers.google.com/health/developer-checklist
+- **在 Claude 里随时问健康数据**：睡眠、心率、HRV（心率变异性）、呼吸频率、皮肤温度、步数、VO2 max（最大摄氧量）等。Claude 会先拿你过去的数据做对比，再回答。
+- **每日健康报告网页**：
+  - 4 个关键指标卡片，外加一个"可能的生病早期信号"提醒。这个提醒由代码按你自己 28 天的基线判断，不是 AI 拍脑袋得出的。
+  - 每张图都可以左右滑动，看 90 天的历史。
+  - 每张图下面有三段解读："昨晚/今天""趋势""留意"。
+- **每周和每月小结**：按周、按月汇总趋势。
 
-1. In the Google Cloud console, create a project and **enable the Google Health API**.
-2. **OAuth consent screen** → User type **External**, publishing status
-   **Testing**. Add the Google account your Air is on as a **Test user**. Add the
-   read-only Health scopes.
-3. **Credentials → Create OAuth client ID → Application type: Desktop app.**
-   Download the JSON as `client_secret.json` into this folder.
+## 整体架构
 
-## Step 2 — Confirm three API strings
+```mermaid
+flowchart LR
+  A[Fitbit Air 手环] -- 蓝牙 --> B[手机 Google Health app]
+  B -- 同步 --> C[Google Health API]
+  C -- 只读 OAuth --> D[你的 Cloud Run 服务器<br/>本仓库代码]
+  D -- MCP 工具 --> E[Claude 网页 / 手机 app]
+  D -- 报告网页 --> F[浏览器]
+  D <-- AI 洞察 / 缓存 --> G[(你自己的私有存储桶)]
+```
 
-Open `google_health_mcp.py`, CONFIG block:
-- `API_BASE` — host + version, from the REST reference.
-- `SCOPES` — exact scope strings, from https://developers.google.com/health/scopes
-  (also update the copy in `get_refresh_token.py` to match).
-- `PARAM_START` / `PARAM_END` — time-filter param names, from the Filters/Endpoints pages.
+- 手环只和手机 app 通信，app 大约每 15 分钟同步一次。所以这里说的"实时"，指的是"和你手机最后一次同步一样新"。
+- 服务器部署在**你自己的** Google Cloud 项目里，不经过任何第三方服务器。
 
-Shortcut: feed Google's parity-tool context file
-(https://developers.google.com/health/migration/parity-tool) to Claude and ask
-it to fill the exact strings.
+## AI 洞察是怎么写出来的：写稿和审稿分开
 
-## Step 3 — Mint your refresh token (once, locally)
+报告里的文字由 AI 撰写，但数字全部由代码计算。流程如下：
 
-    python3 -m venv .venv && source .venv/bin/activate
-    pip install -r requirements.txt
-    python get_refresh_token.py
+```mermaid
+flowchart TD
+  F[① 代码算出「事实清单」<br/>get_insight_facts] --> W[② AI 写草稿]
+  W --> V[③ 代码检查<br/>check_insights：数字是否都来自事实清单、<br/>字数、禁用词如「确诊」]
+  V --> R[④ 另一个 AI 独立审稿<br/>只看事实清单 + 草稿 + 评分标准，<br/>看不到写稿 AI 的思路]
+  R -- 不合格 --> W
+  R -- 合格 --> S[⑤ 存进私有存储桶<br/>save_insights]
+  S --> P[报告网页显示]
+```
 
-A browser opens; approve. It prints three lines:
+- **为什么要两个 AI？** 和写稿、审稿分开是一个道理：审稿的 AI 是一个全新的子智能体（sub-agent），它看不到写稿 AI 的推理过程，只能拿数据去核对，所以不会跟着写稿 AI 一起犯错。第一次实际运行时，13 段解读里有 8 段被它退回重写。
+- 每段文字都会记录是哪个模型写的、哪个模型审的，显示在网页上。
+- 某一段改了一次还没通过，网页就改用代码模板生成的那一版，不会显示没审过的内容。
+- 数据更新以后，旧的解读会被标成"过期"，然后自动换回模板。
 
-    GOOGLE_CLIENT_ID=...
-    GOOGLE_CLIENT_SECRET=...
-    GOOGLE_REFRESH_TOKEN=...
+## 工具一览（MCP tools）
 
-Keep them secret — you'll paste them into Cloud Run next.
+| 工具 | 作用 |
+|---|---|
+| `get_daily_report` | 30 天汇总和 90 天历史，回答健康问题时首选 |
+| `get_period_summary` | 周和月小结 |
+| `get_sleep` / `get_hrv` / `get_resting_heart_rate` | 睡眠、心率变异性、Fitbit 每日估算的静息心率 |
+| `get_sleep_heart_rate` | 用原始心率读数算出昨晚的睡眠最低心率和平均心率 |
+| `get_daily_activity` / `get_activity_timeline` / `get_workouts` | 每日活动量、一天内的活动时间线、运动记录 |
+| `get_data_points` | 读取任意数据类型的原始数据点 |
+| `get_insight_facts` → `check_insights` → `save_insights` | 上面的 AI 洞察流程 |
+| `get_insights` | 读出网页上显示的原文和它依据的事实，用于追问 |
 
-## Step 4 — Deploy free to Google Cloud Run
+## 安全设计（这个仓库是公开的）
 
-Prereqs: install the gcloud CLI, then `gcloud auth login` and
-`gcloud config set project YOUR_PROJECT_ID`.
+| 风险 | 做法 |
+|---|---|
+| 别人连上你的服务器 | 只有 `https://<服务>/<密钥>/mcp` 和 `/<密钥>/report` 能访问，其他地址一律返回 404（见 `guard.py`）。密钥至少 32 个字符，随机生成 |
+| 密钥进了代码库 | 密钥、OAuth 的 client secret、refresh token 都只放在 `env.yaml`（本地）和 Cloud Run 的环境变量里。`.gitignore` 和 `.gcloudignore` 会挡住这些文件，`Dockerfile` 也只复制代码文件 |
+| 不小心提交了密钥 | `tests/test_no_secrets.py` 会扫描所有要发布的文件，发现像密钥的内容（Google OAuth secret、token、API key、私钥、带密钥的网址、项目编号等）就让测试失败 |
+| 健康数据进了代码库 | AI 洞察、事实快照、心率缓存都只存在你自己项目里的**私有**存储桶（开启了 public access prevention），不进 GitHub |
+| 权限太大 | 只申请 Google Health 的 `.readonly` 只读权限，所有工具都只读，不会改你的数据 |
 
-From this folder:
+**如果密钥泄露了**：删掉 `env.yaml` 里 `MCP_PATH_SECRET` 那一行，重新执行部署指南里的 C、D 两步，会生成新的网址，旧网址立刻失效。OAuth client secret 泄露的话，到 Google Cloud 控制台的 Credentials 里重置它。
 
-    gcloud run deploy google-health-mcp \
-      --source . \
-      --region europe-west1 \
-      --allow-unauthenticated \
-      --set-env-vars "GOOGLE_CLIENT_ID=xxx,GOOGLE_CLIENT_SECRET=yyy,GOOGLE_REFRESH_TOKEN=zzz"
+**提交代码前**，可以先跑一遍检查：
 
-- Approve the prompts to enable Cloud Build / Artifact Registry the first time.
-- If any secret value contains a comma, switch the delimiter:
-  `--set-env-vars "^@^GOOGLE_CLIENT_ID=xxx@GOOGLE_CLIENT_SECRET=yyy@GOOGLE_REFRESH_TOKEN=zzz"`
-  (or store them in Secret Manager and use `--set-secrets`).
-- Cloud Run's free tier (≈2M requests/month, scale-to-zero) easily covers
-  personal use — idle costs nothing.
+```bash
+python3 -m unittest discover -s tests
+```
 
-It prints a **Service URL** like `https://google-health-mcp-xxxx.europe-west1.run.app`.
-Your connector URL is that **+ `/mcp`**.
+- `python3 -m unittest`：用 Python 自带的测试工具运行测试
+- `discover -s tests`：自动找出 `tests` 文件夹里的全部测试
 
-Quick sanity check (should return HTTP 400/406, i.e. it's alive and speaking MCP):
+## 快速开始
 
-    curl -i https://YOUR-SERVICE-URL/mcp
+全程在浏览器里的 Google Cloud Shell 完成，电脑上不用安装任何东西。照着 **[DEPLOY_ZH.md](DEPLOY_ZH.md)** 一步步做：
 
-## Step 5 — Add it to claude.ai (web)
+1. **A–B**：建 Google Cloud 项目，开启 Google Health API，设置只读 OAuth
+2. **C**：在 Cloud Shell 里完成一次授权，生成 `env.yaml`
+3. **D–E**：部署到 Cloud Run，然后自检
+4. **F**：在 claude.ai 的 Connectors 里添加服务器网址（选 "No sign-in needed"）
+5. **H**：建私有存储桶，用来保存 AI 洞察
 
-**Settings → Connectors → Add custom connector** → paste `https://YOUR-SERVICE-URL/mcp`.
-On Team/Enterprise accounts only an org owner can add connectors; on personal
-Pro/Max it's self-serve.
+费用：Cloud Run 和 Cloud Storage 都有免费额度，个人使用一般在免费范围内。账单以你自己的 Google Cloud 为准。
 
-## Step 6 — Test in a chat immediately
+## 项目结构
 
-Ask: *"Using the google-health tools, what was my resting heart rate over the
-last two weeks?"* Watch whether Claude actually calls a tool.
+```
+google_health_mcp.py   MCP 服务器：调用 Google Health API，提供各个工具
+guard.py               密钥路径保护（不带密钥的请求返回 404）
+get_refresh_token.py   在 Cloud Shell 里完成 OAuth 授权，写入 env.yaml
+report/
+  metrics.py           计算每日指标、基线、生病早期信号、周和月汇总
+  changes.py           比较今天和昨天：新出现、已恢复、持续中的状态
+  facts.py             生成「事实清单」，给 AI 写解读用
+  prompts.py           写稿规则、审稿标准、服务器说明
+  validate.py          代码检查（数字来源、字数、禁用词）
+  insights.py          代码模板版解读（AI 没写或没通过时用）
+  render.py / web.py   报告网页
+  store.py             私有存储桶的读写
+  vendor_ow/           来自 open-wearables 的睡眠算法（MIT）
+tests/                 单元测试，包括密钥扫描
+```
 
----
+## 已知限制
 
-## Caveats (read these)
+- **约每 7 天要重新授权一次**：OAuth 处于 Testing 模式时，refresh token 大约 7 天过期。重新授权的步骤见 DEPLOY_ZH.md 里的"每周续期"。
+- **原始心率读数很多**：一晚有几千个读数，请求太多会被 Google 限流（返回 429）。服务器会缓存每晚的结果，并在被限流后自动等一会儿再试。
+- **数据只和手机最后一次同步一样新。**
+- **生病早期信号**是基于统计的提醒（和你自己的 28 天基线相比偏离较大），不是诊断。
 
-- **claude.ai web may connect but not use the tools.** Through 2026 there have
-  been repeated reports where a custom remote connector shows *Connected* with
-  its tools listed in Settings, yet the model never gets them in chat (or only
-  offers to use them inside an artifact). The same servers work in Claude Code
-  and via the API. If Step 6 fails that way, it's a platform issue, not your
-  server — the reliable custom-MCP surfaces today are **Claude Code** and the
-  **Messages API**.
-- **The endpoint is public.** claude.ai's connector supports authless or OAuth —
-  there's no static-token field — so this server is reachable by anyone with the
-  URL. Mitigations here: all tools are **read-only**, and the URL is
-  unguessable. If that's not enough for health data, the real fix is putting
-  OAuth in front (heavier), or not using the web surface.
-- **~weekly re-consent.** In OAuth Testing mode the refresh token expires about
-  every 7 days. When calls start failing auth, re-run `get_refresh_token.py` and
-  update `GOOGLE_REFRESH_TOKEN` (`gcloud run services update google-health-mcp
-  --update-env-vars GOOGLE_REFRESH_TOKEN=new`). Publishing to Production avoids
-  this but triggers Google's full verification + likely a security assessment —
-  not worth it for a personal tool.
+## 致谢与许可
 
-## Alternative free host (no deploy)
-
-Run the server locally and expose it with a **Cloudflare Tunnel** (`cloudflared
-tunnel --url http://localhost:8080`) or ngrok — you get a public HTTPS URL while
-your machine is on. Same connector steps, but your laptop has to be running.
-
-## Tools
-
-| Tool | Returns |
-|------|---------|
-| `get_daily_activity(days)`     | steps, distance, active minutes, total calories per day |
-| `get_sleep(days)`              | sleep sessions (stages, duration, efficiency) |
-| `get_resting_heart_rate(days)` | daily resting HR |
-| `get_hrv(days)`                | daily heart-rate variability |
-| `get_workouts(days)`           | logged exercise sessions |
-| `get_data_points(type, days)`  | raw points for any data type (escape hatch) |
+- 基础代码 fork 自 [KaalaAadmi/google-health-mcp](https://github.com/KaalaAadmi/google-health-mcp)，作者 Arnav Bhattacharya。原项目目前没有声明开源许可证。
+- `report/vendor_ow/` 的睡眠算法来自 [the-momentum/open-wearables](https://github.com/the-momentum/open-wearables)，使用 MIT 许可证，详见该文件夹里的 `LICENSE` 和 `UPSTREAM_COMMIT`。
+- 本仓库新增部分的许可证待定。
