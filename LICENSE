@@ -1,0 +1,39 @@
+This repository mixes code under different terms. Please read all three parts.
+
+1. Upstream code (no license granted)
+   The project was forked from https://github.com/KaalaAadmi/google-health-mcp
+   (commit 5a559bc, author Arnav Bhattacharya). That project has not published a
+   license, so the code that comes from it remains under its author's copyright
+   and is NOT covered by the MIT License below. A request to add a license has
+   been made to the original author; this file will be updated if one is added.
+
+2. report/vendor_ow/
+   Copied from https://github.com/the-momentum/open-wearables under the MIT
+   License; see report/vendor_ow/LICENSE.
+
+3. Everything added or changed in this fork (MIT License)
+   This covers, among others: guard.py, the report/ package (except
+   report/vendor_ow/), tests/, DEPLOY_ZH.md, README.md, and all changes made in
+   this fork to google_health_mcp.py and get_refresh_token.py.
+
+MIT License
+
+Copyright (c) 2026 rh9717
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

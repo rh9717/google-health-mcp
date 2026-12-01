@@ -127,4 +127,4 @@ tests/                 单元测试，包括密钥扫描
 
 - 基础代码 fork 自 [KaalaAadmi/google-health-mcp](https://github.com/KaalaAadmi/google-health-mcp)，作者 Arnav Bhattacharya。原项目目前没有声明开源许可证。
 - `report/vendor_ow/` 的睡眠算法来自 [the-momentum/open-wearables](https://github.com/the-momentum/open-wearables)，使用 MIT 许可证，详见该文件夹里的 `LICENSE` 和 `UPSTREAM_COMMIT`。
-- 本仓库新增部分的许可证待定。
+- 本仓库新增和修改的部分使用 MIT 许可证，原项目那部分不在其内，详见 [LICENSE](LICENSE)。已经去请原作者补上许可证。
