@@ -1,0 +1,7 @@
+Source: https://github.com/the-momentum/open-wearables (MIT, see LICENSE)
+Commit: bef97d6 (2026-11-27)
+Files: backend/app/algorithms/{sleep,config_algorithms,scoring_primitives,resilience}.py,
+       backend/app/constants/sleep.py (-> constants_sleep.py)
+Changes: only the import lines at the top of sleep.py (relative imports), and the
+SleepStage model copied in from backend/app/schemas/model_crud/activities/sleep.py.
+Algorithm bodies are byte-identical to upstream.

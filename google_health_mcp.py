@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -34,6 +35,11 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+
+from report import metrics
+from report import insights
+from report.render import render_html
+from report.web import with_report
 
 # ─────────────────────────── CONFIG (confirm these) ──────────────────────────
 API_BASE = os.environ.get("HEALTH_API_BASE", "https://health.googleapis.com/v4")
@@ -56,6 +62,9 @@ SCOPES = [
 SAMPLE_TYPES = {
     "heart-rate", "heart-rate-variability", "oxygen-saturation", "blood-glucose",
     "core-body-temperature", "respiratory-rate-sleep-summary", "weight", "body-fat",
+    # vo2-max / run-vo2-max reject interval.civil_start_time ("not supported for
+    # filtering"), i.e. they are not interval types; treat them as samples.
+    "vo2-max", "run-vo2-max",
 }
 # Data types that do NOT support list(); Google only allows rollUp / dailyRollUp
 # for them ("List is not supported for data type total-calories").
@@ -336,6 +345,135 @@ def get_workouts(days: int = 14) -> str:
     return json.dumps(_points("exercise", days), indent=2)
 
 
+# ── Sleeping heart rate from raw samples ─────────────────────────────────────
+def _heart_rate_between(start: dt.datetime, end: dt.datetime) -> list[dict]:
+    """Raw heart-rate samples covering [start, end]. Tries a narrow civil date-time
+    filter first; if the API rejects that literal (400), falls back to whole dates."""
+    field = _filter_field("heart-rate")
+    lo, hi = start.astimezone(USER_TZ), end.astimezone(USER_TZ)
+    path = "/users/me/dataTypes/heart-rate/dataPoints"
+    try:
+        return _get(path, {"filter": f'{field} >= "{lo:%Y-%m-%dT%H:%M:%S}" AND {field} <= "{hi:%Y-%m-%dT%H:%M:%S}"'})
+    except RuntimeError as exc:
+        if not str(exc).startswith("400 "):
+            raise
+    return _get(path, {"filter": f'{field} >= "{lo.date().isoformat()}" AND '
+                                 f'{field} < "{(hi.date() + dt.timedelta(days=1)).isoformat()}"'})
+
+
+def _last_night_heart_rate(sleep_points: list[dict] | None = None) -> dict:
+    nights = metrics.parse_nights(sleep_points if sleep_points is not None else _points("sleep", 2))
+    if not nights:
+        return {"error": "no main sleep in the last 2 days"}
+    n = nights[-1]
+    raw = _heart_rate_between(n["start"], n["end"])
+    stats = metrics.sleep_heart_rate(metrics.heart_rate_samples(raw), n["start"], n["end"])
+    out = {"night": n["wake"].isoformat(), "sleep_start": n["start"].strftime("%H:%M"),
+           "sleep_end": n["end"].strftime("%H:%M"), "raw_points": len(raw)}
+    if stats:
+        return out | stats
+    return out | {"error": "no heart-rate samples inside the sleep window",
+                  "example_point": raw[0] if raw else None}
+
+
+@mcp.tool()
+def get_sleep_heart_rate() -> str:
+    """Last night's sleeping heart rate computed from raw heart-rate samples: lowest
+    and average bpm while asleep (main sleep), and how many samples were used."""
+    return json.dumps(_last_night_heart_rate(), ensure_ascii=False, default=str)
+
+
+# ── Daily report (shared by the /report page and the get_daily_report tool) ──
+REPORT_WINDOW_DAYS = 30
+REPORT_CACHE_SECONDS = 300          # opening the page twice within 5 min reuses the data
+_report_cache: dict[int, tuple[float, dict]] = {}
+_report_lock = threading.Lock()
+
+
+def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
+    """Fetch everything the report needs and compute it (cached for a few minutes)."""
+    with _report_lock:
+        hit = _report_cache.get(window_days)
+        if hit and time.time() - hit[0] < REPORT_CACHE_SECONDS:
+            return hit[1]
+        today = _today()
+        hist = max(metrics.HISTORY_DAYS, window_days)          # charts scroll back this far
+        hrv_days = max(hist, window_days + metrics.HRV_RANGE_DAYS + metrics.HRV_BASELINE_DAYS)
+        raw: dict[str, Any] = {}
+        for key, data_type, days in (("sleep", "sleep", hist + 1),
+                                     ("hrv", "daily-heart-rate-variability", hrv_days),
+                                     ("rhr", "daily-resting-heart-rate", hist),
+                                     ("rr", "daily-respiratory-rate", hist),
+                                     ("temp", "daily-sleep-temperature-derivations", hist),
+                                     ("spo2", "daily-oxygen-saturation", hist),
+                                     ("vo2", "daily-vo2-max", hist)):
+            try:
+                raw[key] = _points(data_type, days)
+            except Exception as exc:          # one missing type must not break the report
+                print(f"report: {data_type} failed: {exc!r}", flush=True)
+                raw[key] = []
+        try:
+            raw["steps"] = _daily_rollup("steps", today - dt.timedelta(days=hist), today + dt.timedelta(days=1))
+        except Exception as exc:
+            print(f"report: steps failed: {exc!r}", flush=True)
+            raw["steps"] = []
+        try:
+            raw["timeline"] = _timeline("steps", dt.datetime.combine(today, dt.time(0), tzinfo=USER_TZ),
+                                        dt.datetime.now(USER_TZ), 30)
+        except Exception as exc:
+            print(f"report: steps timeline failed: {exc!r}", flush=True)
+            raw["timeline"] = []
+        try:
+            hr = _last_night_heart_rate(raw["sleep"])
+            raw["sleep_hr"] = hr if "min" in hr else None
+        except Exception as exc:
+            print(f"report: sleeping heart rate failed: {exc!r}", flush=True)
+            raw["sleep_hr"] = None
+        rep = metrics.build_report(raw, today, window_days)
+        _report_cache[window_days] = (time.time(), rep)
+        return rep
+
+
+def report_page_html() -> str:
+    return render_html(_report())
+
+
+@mcp.tool()
+def get_daily_report(days: int = REPORT_WINDOW_DAYS) -> str:
+    """The daily health report as numbers (durations in minutes; show them as "X小时Y分钟"):
+    last night (duration, efficiency, bed/wake time,
+    stages, morning time awake in bed, awakenings, Open Wearables sleep score), HRV 7-day
+    baseline vs personal normal range, HRV resilience, sleep regularity (SRI), social
+    jetlag, steps, rule-based flags, and the last 7 days of each series. Same numbers as
+    the report web page (/report next to /mcp in the connector URL). days: 7 to 60."""
+    days = max(7, min(int(days), 60))
+    rep = _report(days)
+    out = {k: rep[k] for k in ("generated_for", "coverage", "hrv_status", "resilience", "summary", "flags",
+                               "constants", "today", "sleep_hr", "illness")}
+    if rep["last_night"]:
+        out["last_night"] = {k: v for k, v in rep["last_night"].items() if k != "stages"}
+    out["last_7_nights"] = [{k: r[k] for k in ("date", "bed", "up", "tst_min", "eff", "awake", "tail", "deep", "rem",
+                                               "hrv", "rhr", "nrem")}
+                            | {"score": r["score"].get("overall")} for r in rep["nights"][-7:]]
+    out["last_7_days"] = {k: v[-7:] for k, v in rep["series"].items()}
+    out["insights"] = insights.build(rep)
+    return json.dumps(out, ensure_ascii=False, default=str)
+
+
+@mcp.tool()
+def get_period_summary(period: str = "week") -> str:
+    """Weekly or monthly health summary computed on the server. period="week": this week
+    (Monday to today) vs last week vs the average of the 4 weeks before. period="month":
+    this month so far vs last month. Includes sleep duration (minutes; show as X小时Y分钟),
+    nights under 7 h, bedtime, sleep regularity (SRI), deep/REM share, HRV, resting HR
+    (Fitbit daily estimate), sleeping HR (non-REM average), respiratory rate, skin
+    temperature deviation, steps and days reaching 10,000."""
+    if period not in ("week", "month"):
+        return json.dumps({"error": 'period must be "week" or "month"'})
+    rep = _report()
+    return json.dumps(rep["periods"][period] | {"illness_today": rep["illness"]}, ensure_ascii=False, default=str)
+
+
 if __name__ == "__main__":
     import uvicorn
 
@@ -344,9 +482,10 @@ if __name__ == "__main__":
     # Bind host/port explicitly via uvicorn rather than through FastMCP settings,
     # so it works the same across mcp versions. streamable_http_app() carries the
     # stateless_http / json_response settings set on the FastMCP instance above.
-    # The endpoint is only reachable at /<MCP_PATH_SECRET>/mcp (see guard.py).
+    # The endpoint is only reachable at /<MCP_PATH_SECRET>/mcp (see guard.py); the report
+    # page sits behind the same guard at /<MCP_PATH_SECRET>/report.
     uvicorn.run(
-        secret_path_guard(mcp.streamable_http_app(), load_secret()),
+        secret_path_guard(with_report(mcp.streamable_http_app(), report_page_html), load_secret()),
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
     )
