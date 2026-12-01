@@ -125,6 +125,46 @@ class ReportAndPage(unittest.TestCase):
         render_html(rep)
 
 
+class DisplayRules(unittest.TestCase):
+    """Rules the user set on 2026-12-01: durations as X小时Y分钟, three separate heart-rate
+    numbers, 10,000-step goal with today's progress."""
+
+    def test_fmt_dur(self):
+        self.assertEqual(metrics.fmt_dur(8), "8分钟")
+        self.assertEqual(metrics.fmt_dur(60), "1小时0分钟")
+        self.assertEqual(metrics.fmt_dur(511), "8小时31分钟")
+        self.assertEqual(metrics.fmt_dur(None), "—")
+
+    def test_sleep_heart_rate_only_counts_sleep_window(self):
+        n = metrics.parse_nights([night(TODAY, 23, 8)])[0]
+        utc = lambda t: _iso(t)
+        pts = [{"heartRate": {"sampleTime": {"physicalTime": utc(n["start"] + dt.timedelta(minutes=m))}, "beatsPerMinute": b}}
+               for m, b in [(-30, "80"), (60, "58"), (200, "52"), (600, "90")]]
+        hr = metrics.sleep_heart_rate(metrics.heart_rate_samples(pts), n["start"], n["end"])
+        self.assertEqual((hr["min"], hr["avg"], hr["count"]), (52, 55.0, 2))
+
+    def test_cumulative_steps(self):
+        tl = [{"start": "2026-12-14 08:00", "steps": {"countSum": "1200"}},
+              {"start": "2026-12-14 08:30", "steps": {"countSum": "800"}}]
+        self.assertEqual(metrics.cumulative_steps(tl), [["08:00", 1200], ["08:30", 2000]])
+
+    def test_page_follows_display_rules(self):
+        raw = ReportAndPage().raw()
+        raw["hrv"] = [{"dailyHeartRateVariability": {"date": {"year": d.year, "month": d.month, "day": d.day},
+                                                     "averageHeartRateVariabilityMilliseconds": 30.0,
+                                                     "nonRemHeartRateBeatsPerMinute": "55"}} for d in DAYS]
+        raw["sleep_hr"] = {"min": 49, "avg": 54.2, "count": 480}
+        raw["timeline"] = [{"start": "2026-12-14 08:00", "steps": {"countSum": "3000"}}]
+        rep = metrics.build_report(raw, TODAY, 14)
+        self.assertEqual(rep["today"]["remaining"], 1000)
+        page = render_html(rep)
+        for text in ("7小时15分钟", "≥ 7 小时", "静息心率（Fitbit 每日估算）", "睡眠心率（非 REM 平均）", "55 bpm",
+                     "睡眠最低心率", "49 bpm", "离 10,000 还差 1,000", "≥ 10,000（你的目标）"):
+            self.assertIn(text, page)
+        self.assertNotRegex(page, r"__[A-Z0-9_]+__")
+        self.assertNotRegex(page.split("<script>")[0], r"\d h[；，。（）]")   # no "7.5 h" style durations
+
+
 class ReportRoute(unittest.TestCase):
     def call(self, path, method="GET", make=lambda: "<html>ok</html>"):
         async def inner(scope, receive, send):

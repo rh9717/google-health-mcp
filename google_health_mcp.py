@@ -61,6 +61,9 @@ SCOPES = [
 SAMPLE_TYPES = {
     "heart-rate", "heart-rate-variability", "oxygen-saturation", "blood-glucose",
     "core-body-temperature", "respiratory-rate-sleep-summary", "weight", "body-fat",
+    # vo2-max / run-vo2-max reject interval.civil_start_time ("not supported for
+    # filtering"), i.e. they are not interval types; treat them as samples.
+    "vo2-max", "run-vo2-max",
 }
 # Data types that do NOT support list(); Google only allows rollUp / dailyRollUp
 # for them ("List is not supported for data type total-calories").
@@ -341,6 +344,44 @@ def get_workouts(days: int = 14) -> str:
     return json.dumps(_points("exercise", days), indent=2)
 
 
+# ── Sleeping heart rate from raw samples ─────────────────────────────────────
+def _heart_rate_between(start: dt.datetime, end: dt.datetime) -> list[dict]:
+    """Raw heart-rate samples covering [start, end]. Tries a narrow civil date-time
+    filter first; if the API rejects that literal (400), falls back to whole dates."""
+    field = _filter_field("heart-rate")
+    lo, hi = start.astimezone(USER_TZ), end.astimezone(USER_TZ)
+    path = "/users/me/dataTypes/heart-rate/dataPoints"
+    try:
+        return _get(path, {"filter": f'{field} >= "{lo:%Y-%m-%dT%H:%M:%S}" AND {field} <= "{hi:%Y-%m-%dT%H:%M:%S}"'})
+    except RuntimeError as exc:
+        if not str(exc).startswith("400 "):
+            raise
+    return _get(path, {"filter": f'{field} >= "{lo.date().isoformat()}" AND '
+                                 f'{field} < "{(hi.date() + dt.timedelta(days=1)).isoformat()}"'})
+
+
+def _last_night_heart_rate(sleep_points: list[dict] | None = None) -> dict:
+    nights = metrics.parse_nights(sleep_points if sleep_points is not None else _points("sleep", 2))
+    if not nights:
+        return {"error": "no main sleep in the last 2 days"}
+    n = nights[-1]
+    raw = _heart_rate_between(n["start"], n["end"])
+    stats = metrics.sleep_heart_rate(metrics.heart_rate_samples(raw), n["start"], n["end"])
+    out = {"night": n["wake"].isoformat(), "sleep_start": n["start"].strftime("%H:%M"),
+           "sleep_end": n["end"].strftime("%H:%M"), "raw_points": len(raw)}
+    if stats:
+        return out | stats
+    return out | {"error": "no heart-rate samples inside the sleep window",
+                  "example_point": raw[0] if raw else None}
+
+
+@mcp.tool()
+def get_sleep_heart_rate() -> str:
+    """Last night's sleeping heart rate computed from raw heart-rate samples: lowest
+    and average bpm while asleep (main sleep), and how many samples were used."""
+    return json.dumps(_last_night_heart_rate(), ensure_ascii=False, default=str)
+
+
 # ── Daily report (shared by the /report page and the get_daily_report tool) ──
 REPORT_WINDOW_DAYS = 30
 REPORT_CACHE_SECONDS = 300          # opening the page twice within 5 min reuses the data
@@ -362,7 +403,8 @@ def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
                                      ("rhr", "daily-resting-heart-rate", window_days),
                                      ("rr", "daily-respiratory-rate", window_days),
                                      ("temp", "daily-sleep-temperature-derivations", window_days),
-                                     ("spo2", "daily-oxygen-saturation", window_days)):
+                                     ("spo2", "daily-oxygen-saturation", window_days),
+                                     ("vo2", "daily-vo2-max", window_days)):
             try:
                 raw[key] = _points(data_type, days)
             except Exception as exc:          # one missing type must not break the report
@@ -373,6 +415,18 @@ def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
         except Exception as exc:
             print(f"report: steps failed: {exc!r}", flush=True)
             raw["steps"] = []
+        try:
+            raw["timeline"] = _timeline("steps", dt.datetime.combine(today, dt.time(0), tzinfo=USER_TZ),
+                                        dt.datetime.now(USER_TZ), 30)
+        except Exception as exc:
+            print(f"report: steps timeline failed: {exc!r}", flush=True)
+            raw["timeline"] = []
+        try:
+            hr = _last_night_heart_rate(raw["sleep"])
+            raw["sleep_hr"] = hr if "min" in hr else None
+        except Exception as exc:
+            print(f"report: sleeping heart rate failed: {exc!r}", flush=True)
+            raw["sleep_hr"] = None
         rep = metrics.build_report(raw, today, window_days)
         _report_cache[window_days] = (time.time(), rep)
         return rep
@@ -384,17 +438,20 @@ def report_page_html() -> str:
 
 @mcp.tool()
 def get_daily_report(days: int = REPORT_WINDOW_DAYS) -> str:
-    """The daily health report as numbers: last night (duration, efficiency, bed/wake time,
+    """The daily health report as numbers (durations in minutes; show them as "X小时Y分钟"):
+    last night (duration, efficiency, bed/wake time,
     stages, morning time awake in bed, awakenings, Open Wearables sleep score), HRV 7-day
     baseline vs personal normal range, HRV resilience, sleep regularity (SRI), social
     jetlag, steps, rule-based flags, and the last 7 days of each series. Same numbers as
     the report web page (/report next to /mcp in the connector URL). days: 7 to 60."""
     days = max(7, min(int(days), 60))
     rep = _report(days)
-    out = {k: rep[k] for k in ("generated_for", "coverage", "hrv_status", "resilience", "summary", "flags", "constants")}
+    out = {k: rep[k] for k in ("generated_for", "coverage", "hrv_status", "resilience", "summary", "flags",
+                               "constants", "today", "sleep_hr")}
     if rep["last_night"]:
         out["last_night"] = {k: v for k, v in rep["last_night"].items() if k != "stages"}
-    out["last_7_nights"] = [{k: r[k] for k in ("date", "bed", "up", "tst_h", "eff", "awake", "tail", "deep", "rem", "hrv", "rhr")}
+    out["last_7_nights"] = [{k: r[k] for k in ("date", "bed", "up", "tst_min", "eff", "awake", "tail", "deep", "rem",
+                                               "hrv", "rhr", "nrem")}
                             | {"score": r["score"].get("overall")} for r in rep["nights"][-7:]]
     out["last_7_days"] = {k: v[-7:] for k, v in rep["series"].items()}
     return json.dumps(out, ensure_ascii=False, default=str)

@@ -9,7 +9,8 @@ Sources of each method (also cited in the report page):
 - HRV baseline / normal range: HRV4Training-style (Altini): 7-day baseline of ln(HRV)
   compared with a personal normal range built from up to 60 earlier days.
 - Reference values: >= 7 h sleep (AASM/SRS 2015); 8,000-10,000 steps/day for adults
-  under 60 (Paluch et al., Lancet Public Health 2022).
+  under 60 (Paluch et al., Lancet Public Health 2022). The user's own goal is 10,000.
+- Durations are always written "X小时Y分钟" (or "Y分钟" under one hour): fmt_dur().
 """
 from __future__ import annotations
 
@@ -24,7 +25,8 @@ from .vendor_ow.resilience import calculate_hrv_cv
 
 # Tunable constants (documented in the report so the numbers are explainable)
 SLEEP_TARGET_H = 7.0
-STEPS_TARGETS = (8000, 10000)
+STEP_GOAL = 10000                # the user's own daily goal
+STEPS_TARGETS = (STEP_GOAL, 8000)  # goal first; 8,000 = lower end of the research range
 LOW_STEPS_NO_DEVICE = 500        # below this, the phone/band was most likely not carried
 HRV_BASELINE_DAYS = 7
 HRV_BASELINE_MIN = 3
@@ -36,6 +38,14 @@ MIDNIGHT_WAKE_MIN = 5            # awakenings shorter than this are ignored
 
 STAGE_CODE = {"AWAKE": 0, "REM": 1, "LIGHT": 2, "DEEP": 3}
 _OW_STAGE = {0: "awake", 1: "rem", 2: "light", 3: "deep"}
+
+
+def fmt_dur(minutes: float | None) -> str:
+    """Display rule: "X小时Y分钟", or "Y分钟" when under one hour."""
+    if minutes is None:
+        return "—"
+    m = int(round(minutes))
+    return f"{m // 60}小时{m % 60}分钟" if m >= 60 else f"{m}分钟"
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
@@ -86,6 +96,58 @@ def daily_values(points: list[dict], wrapper: str, field: str) -> dict[dt.date, 
         rec = p.get(wrapper)
         if rec and field in rec:
             out[_date(rec["date"])] = float(rec[field])
+    return out
+
+
+def daily_any(points: list[dict]) -> dict[dt.date, float]:
+    """Daily records whose value field is not pinned down (e.g. daily-vo2-max): first number."""
+    out = {}
+    for p in points:
+        for rec in p.values():
+            if isinstance(rec, dict) and "date" in rec:
+                for k, v in rec.items():
+                    try:
+                        out[_date(rec["date"])] = float(v)
+                        break
+                    except (TypeError, ValueError):
+                        continue
+    return out
+
+
+def heart_rate_samples(points: list[dict]) -> list[tuple[dt.datetime, float]]:
+    """(UTC time, bpm) from raw heart-rate data points."""
+    out = []
+    for p in points:
+        rec = p.get("heartRate") or next((v for v in p.values() if isinstance(v, dict) and "sampleTime" in v), None)
+        if not rec or "sampleTime" not in rec:
+            continue
+        t = rec["sampleTime"].get("physicalTime")
+        try:
+            bpm = float(rec.get("beatsPerMinute"))
+        except (TypeError, ValueError):
+            continue
+        if t:
+            out.append((dt.datetime.fromisoformat(t.replace("Z", "+00:00")), bpm))
+    return out
+
+
+def sleep_heart_rate(samples: list[tuple[dt.datetime, float]], start: dt.datetime, end: dt.datetime) -> dict | None:
+    """Lowest and average heart rate between sleep start and end (aware datetimes)."""
+    inside = [b for t, b in samples if start <= t <= end]
+    if not inside:
+        return None
+    return {"min": round(min(inside)), "avg": round(st.mean(inside), 1), "count": len(inside)}
+
+
+def cumulative_steps(timeline: list[dict]) -> list[list]:
+    """Today's 30-minute step windows -> [["HH:MM", running total], ...]."""
+    out, total = [], 0.0
+    for w in timeline:
+        v = (w.get("steps") or {}).get("countSum")
+        if v is None or "start" not in w:
+            continue
+        total += float(v)
+        out.append([w["start"][-5:], round(total)])
     return out
 
 
@@ -228,6 +290,8 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
     nights = [n for n in nights_all if n["wake"] > start]
     hrv = daily_values(raw.get("hrv", []), "dailyHeartRateVariability", "averageHeartRateVariabilityMilliseconds")
     rhr = daily_values(raw.get("rhr", []), "dailyRestingHeartRate", "beatsPerMinute")
+    nrem = daily_values(raw.get("hrv", []), "dailyHeartRateVariability", "nonRemHeartRateBeatsPerMinute")
+    vo2 = daily_any(raw.get("vo2", []))
     rr = daily_values(raw.get("rr", []), "dailyRespiratoryRate", "breathsPerMinute")
     tnight = daily_values(raw.get("temp", []), "dailySleepTemperatureDerivations", "nightlyTemperatureCelsius")
     tbase = daily_values(raw.get("temp", []), "dailySleepTemperatureDerivations", "baselineTemperatureCelsius")
@@ -243,10 +307,10 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
         rows.append(dict(
             date=n["wake"].isoformat(), dow=n["wake"].weekday(), bed=n["start"].strftime("%H:%M"),
             up=n["end"].strftime("%H:%M"), bed_min=n["start"].hour * 60 + n["start"].minute,
-            tst_h=round(n["tst"] / 60, 2), eff=n["eff"], awake=n["awake"], deep=n["deep"], rem=n["rem"],
+            tst_h=round(n["tst"] / 60, 2), tst_min=n["tst"], eff=n["eff"], awake=n["awake"], deep=n["deep"], rem=n["rem"],
             light=n["light"], tail=morning_tail(n), wakes=midnight_wakes(n), score=sc,
             stages=[[a, b, c] for a, b, c, _, _ in n["stages"]],
-            hrv=hrv.get(n["wake"]), rhr=rhr.get(n["wake"]),
+            hrv=hrv.get(n["wake"]), rhr=rhr.get(n["wake"]), nrem=nrem.get(n["wake"]),
         ))
 
     last = rows[-1] if rows else None
@@ -288,8 +352,12 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
             "rhr_mean": _mean([v for d, v in rhr.items() if start < d <= today]),
             "spo2_mean": _mean([v for d, v in spo2.items() if start < d <= today]),
         },
-        "series": {"hrv": series(hrv), "rhr": series(rhr), "rr": series(rr), "temp": series(temp),
-                   "steps": series(steps), "spo2": series(spo2)},
+        "series": {"hrv": series(hrv), "rhr": series(rhr), "nrem": series(nrem), "rr": series(rr),
+                   "temp": series(temp), "steps": series(steps), "spo2": series(spo2), "vo2": series(vo2)},
+        "today": {"steps": steps.get(today), "goal": STEP_GOAL,
+                  "remaining": max(STEP_GOAL - steps.get(today, 0), 0),
+                  "cumulative": cumulative_steps(raw.get("timeline", []))},
+        "sleep_hr": raw.get("sleep_hr"),
         "nights": rows,
         "constants": {"sleep_target_h": SLEEP_TARGET_H, "steps_targets": list(STEPS_TARGETS),
                       "temp_flag_c": TEMP_FLAG_C, "hrv_range_sd": HRV_RANGE_SD, "hrv_range_days": HRV_RANGE_DAYS},
@@ -307,9 +375,9 @@ def _flags(rep: dict, temp: dict, rhr: dict) -> list[str]:
     if not rep["coverage"]["last_night_is_today"]:
         out.append(f"最新一晚的记录是 {ln['date']}，不是今天早上，昨晚可能没戴手环或者还没同步。")
     if ln["tst_h"] < SLEEP_TARGET_H:
-        out.append(f"昨晚睡着 {ln['tst_h']} 小时，低于 {SLEEP_TARGET_H:g} 小时。")
+        out.append(f"昨晚睡着 {fmt_dur(ln['tst_min'])}，低于 {SLEEP_TARGET_H:g} 小时。")
     if ln["tail"] >= 30:
-        out.append(f"醒来后在床上躺了 {ln['tail']} 分钟，这是效率偏低的主要原因。")
+        out.append(f"醒来后在床上躺了 {fmt_dur(ln['tail'])}，这是效率偏低的主要原因。")
     recent = sorted(temp.items())[-3:]
     if len(recent) == 3 and all(v >= TEMP_FLAG_C for _, v in recent):
         out.append("夜间体温已连续 3 晚高于平常值 0.7°C 以上，如果同时心率偏高，留意是不是快生病了。")
