@@ -38,7 +38,11 @@ def _last(points: list[list], n: int) -> list[list]:
 
 
 def _series_line(name: str, points: list[list], fmt) -> str:
-    return f"{name}（最近 {len(points)} 个数据）：" + "，".join(f"{_md(d)} {fmt(v)}" for d, v in points) if points else f"{name}：没有数据"
+    if not points:
+        return f"{name}：没有数据"
+    gap = max(((dt.date.fromisoformat(b[0]) - dt.date.fromisoformat(a[0])).days for a, b in zip(points, points[1:])), default=0)
+    note = f"（中间最长间隔 {gap} 天，不连续）" if gap > 3 else ""
+    return f"{name}（最近 {len(points)} 个数据{note}）：" + "，".join(f"{_md(d)} {fmt(v)}" for d, v in points)
 
 
 def build(rep: dict) -> dict:
@@ -68,7 +72,9 @@ def build(rep: dict) -> dict:
                           "最近 7 晚每晚时长：" + "，".join(f"{_md(r['date'])} {fmt_dur(r['tst_min'])}" for r in r7)]
         f["window"] += [f"昨晚 {ln['bed']} 入睡，{ln['up']} 起床",
                         "最近 7 晚入睡/起床：" + "，".join(f"{_md(r['date'])} {r['bed']}→{r['up']}" for r in r7),
-                        f"SRI：{rep['window_days']} 天 {s['sri']}，最近 7 晚 {s['sri_last7']}；入睡时间标准差 {fmt_dur(s['bed_sd_min'])}；"
+                        f"SRI：{rep['window_days']} 天 {s['sri'] if s['sri'] is not None else '数据不足'}，"
+                        f"最近 7 晚 {s['sri_last7'] if s['sri_last7'] is not None else '数据不足'}；"
+                        f"入睡时间标准差 {fmt_dur(s['bed_sd_min']) if s['bed_sd_min'] is not None else '数据不足'}；"
                         f"社会时差 {fmt_dur(s['sjl_h'] * 60) if s['sjl_h'] is not None else '数据不足'}"]
         f["stages"] += [f"昨晚深睡 {fmt_dur(ln['deep'])}（{100 * ln['deep'] / tot(ln):.0f}%），REM {fmt_dur(ln['rem'])}（{100 * ln['rem'] / tot(ln):.0f}%），"
                         f"浅睡 {fmt_dur(ln['light'])}，清醒 {fmt_dur(ln['awake'])}，醒后在床 {fmt_dur(ln['tail'])}",
@@ -81,8 +87,11 @@ def build(rep: dict) -> dict:
 
         # ── recovery ──
         hs, hw = rep.get("hrv_status") or {}, rep.get("hrv_status_week_ago") or {}
-        f["hrv"] += [f"昨晚 HRV {ln.get('hrv')} ms；7 天基线 {hs.get('baseline')} ms（一周前 {hw.get('baseline')} ms）；"
-                     f"正常范围 {hs.get('range')}；状态 {hs.get('state')}",
+        na = lambda v, unit="": f"{v}{unit}" if v is not None else "数据不足"
+        state = {"within": "在正常范围内", "above": "高于正常范围", "below": "低于正常范围",
+                 "building_range": "正常范围建立中", "insufficient_recent": "最近 7 天不足 3 晚，不计算基线"}.get(hs.get("state"), "—")
+        f["hrv"] += [f"昨晚 HRV {na(ln.get('hrv'), ' ms')}；7 天基线 {na(hs.get('baseline'), ' ms')}（一周前 {na(hw.get('baseline'), ' ms')}）；"
+                     f"正常范围 {na(hs.get('range'))}；状态：{state}",
                      _series_line("HRV", _last(ser["hrv"], 7), lambda v: f"{v:g} ms")]
         shr = rep.get("sleep_hr") or {}
         f["rhr"] += [f"静息心率（Fitbit 每日估算）{ln.get('rhr')} bpm；睡眠心率（非 REM 平均）{ln.get('nrem')} bpm；"

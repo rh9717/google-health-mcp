@@ -37,4 +37,5 @@ SERVER_INSTRUCTIONS = """This server holds one user's Fitbit Air health data (Go
 - To refresh the report's AI insights: get_insight_facts -> write a draft following writer_rules ->
   check_insights (code checks) -> have a fresh sub-agent that sees ONLY the facts, the draft and
   review_rubric review it -> revise failed sections once -> save_insights. Sections that still fail
-  are left out and the page shows the code template for them."""
+  are left out and the page shows the code template for them. Pass writer_model and reviewer_model
+  (exact model names) to save_insights; the reviewer sub-agent should run on the same top model."""

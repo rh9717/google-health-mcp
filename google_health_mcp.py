@@ -492,10 +492,11 @@ def check_insights(payload: str) -> str:
 
 
 @mcp.tool()
-def save_insights(payload: str, review_notes: str = "") -> str:
+def save_insights(payload: str, review_notes: str = "", writer_model: str = "", reviewer_model: str = "") -> str:
     """Save reviewed AI insights for today's report page. Runs the same code checks again;
     sections that fail are left out (the page shows the template for them).
-    review_notes: the independent reviewer's verdict, kept with the insights."""
+    review_notes: the independent reviewer's verdict, kept with the insights.
+    writer_model / reviewer_model: the exact model names that wrote and reviewed (shown on the page)."""
     data = _payload(payload)
     fx, result = _check(data)
     if fx is None or "_" in result["errors"]:
@@ -509,6 +510,7 @@ def save_insights(payload: str, review_notes: str = "") -> str:
         "top": data.get("top") if "top" in keep else None,
         "sections": {k: v for k, v in (data.get("sections") or {}).items() if k in keep},
         "rejected": result["errors"], "review_notes": review_notes[:4000],
+        "writer_model": writer_model[:80], "reviewer_model": reviewer_model[:80],
     }
     body = json.dumps(doc, ensure_ascii=False).encode()
     day = fx["generated_for"]
