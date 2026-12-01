@@ -89,11 +89,12 @@ def build(rep: dict) -> dict[str, dict[str, str]]:
     gap = target - ln["tst_min"]
     short = [r for r in r7 if r["tst_min"] < target]
     debt = sum(target - r["tst_min"] for r in short)
-    streak = 0
+    streak, expect = 0, last         # consecutive calendar nights only (gaps break the streak)
     for r in reversed(rows):
-        if r["tst_min"] >= target:
+        if _d(r["date"]) != expect or r["tst_min"] >= target:
             break
         streak += 1
+        expect -= dt.timedelta(days=1)
     watch = []
     if short:
         watch.append(f"最近 7 晚有 {len(short)} 晚不到 7 小时，累计少睡 {fmt_dur(debt)}")

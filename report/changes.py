@@ -36,11 +36,12 @@ def statuses(rows: list[dict], s: dict[str, dict], day: dt.date) -> dict[str, di
     last7 = _nights_upto(upto, day)
     prev7 = [r for r in upto if _iso(day - dt.timedelta(days=13)) <= r["date"] <= _iso(day - dt.timedelta(days=7))]
 
-    streak = 0
+    streak, expect = 0, day          # only truly consecutive nights ending on `day` count
     for r in reversed(upto):
-        if r["tst_min"] >= target:
+        if r["date"] != _iso(expect) or r["tst_min"] >= target:
             break
         streak += 1
+        expect -= dt.timedelta(days=1)
     if streak >= 3:
         out["short_sleep_streak"] = {"label": "连续睡不够 7 小时", "detail": f"连续 {streak} 晚"}
 

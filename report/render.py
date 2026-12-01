@@ -100,7 +100,10 @@ def render_html(rep: dict, ai: dict | None = None) -> str:
     if ai and ai.get("saved_at"):
         t = dt.datetime.fromisoformat(ai["saved_at"])
         n_ai = sum(src == "ai" for _, src in ins.values())
-        ai_line = f"AI 洞察更新于 {t:%H:%M}（{n_ai}/{len(ins)} 段由 AI 撰写并通过审核，其余为规则模板）"
+        who = ""
+        if ai.get("writer_model"):
+            who = f"；{ai['writer_model']} 撰写" + (f"，{ai['reviewer_model']} 审核" if ai.get("reviewer_model") else "")
+        ai_line = f"AI 洞察更新于 {t:%H:%M}（{n_ai}/{len(ins)} 段由 AI 撰写并通过审核，其余为规则模板{who}）"
     else:
         ai_line = "今天的 AI 洞察还没有生成，下面暂时显示规则模板"
     s, ln = rep["summary"], rep["last_night"]

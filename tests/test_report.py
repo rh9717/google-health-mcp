@@ -347,6 +347,15 @@ class AIInsights(unittest.TestCase):
         self.assertEqual((base["new"], base["resolved"]), ([], []))
         self.assertEqual([c["key"] for c in base["persisting"]], ["steps_below_goal"])
 
+    def test_streak_needs_consecutive_nights(self):
+        from report import changes
+        gap = [d for d in DAYS if d < TODAY - dt.timedelta(days=5) or d == TODAY]
+        raw = ReportAndPage().raw()
+        raw["sleep"] = [night(d, 23.5, 5) for d in gap]          # short nights, but with a 5-day hole
+        rep = metrics.build_report(raw, TODAY, 14)
+        keys = {c["key"] for c in rep["changes"]["new"] + rep["changes"]["persisting"] + rep["changes"]["resolved"]}
+        self.assertNotIn("short_sleep_streak", keys)
+
     def test_facts_versions_follow_data(self):
         from report import facts
         a, b = facts.build(self.rep()), facts.build(self.rep(short_last=True))
