@@ -112,18 +112,20 @@ gcloud run services update google-health-mcp --region us-central1 --env-vars-fil
 AI 写好的洞察存在你自己 Google Cloud 项目里的**私有**存储桶，不放 GitHub（这个仓库是公开的）。在 Cloud Shell 里运行：
 
 ```bash
-BUCKET=health-insights-1049322940158
+PROJECT_NUMBER=$(gcloud projects describe "$(gcloud config get-value project)" --format='value(projectNumber)')
+BUCKET=health-insights-$PROJECT_NUMBER
 gcloud storage buckets create gs://$BUCKET --location=us-central1 --uniform-bucket-level-access --public-access-prevention
 gcloud storage buckets add-iam-policy-binding gs://$BUCKET \
-  --member=serviceAccount:1049322940158-compute@developer.gserviceaccount.com --role=roles/storage.objectAdmin
+  --member=serviceAccount:$PROJECT_NUMBER-compute@developer.gserviceaccount.com --role=roles/storage.objectAdmin
 gcloud run services update google-health-mcp --region us-central1 --update-env-vars INSIGHTS_BUCKET=$BUCKET
 echo "INSIGHTS_BUCKET: \"$BUCKET\"" >> ~/google-health-mcp/env.yaml
 ```
 
-- 第 1 行：给存储桶起名（名字全球唯一，用项目编号做后缀）
-- 第 2 行：创建私有存储桶，`--public-access-prevention` 保证它不能被公开
-- 第 3 行：只允许服务器的服务账号读写这个桶
-- 第 4 行：告诉服务器桶的名字（`--update-env-vars` 只新增这一项，不动其他设置）
-- 第 5 行：把桶名也写进 env.yaml，这样每周重新授权时不会把它覆盖掉
+- 第 1 行：查出你自己项目的编号（project number），存进变量 `PROJECT_NUMBER`，不用手抄
+- 第 2 行：给存储桶起名（名字全球唯一，用项目编号做后缀）
+- 第 3 行：创建私有存储桶，`--public-access-prevention` 保证它不能被公开
+- 第 4 行：只允许服务器的服务账号读写这个桶
+- 第 5 行：告诉服务器桶的名字（`--update-env-vars` 只新增这一项，不动其他设置）
+- 第 6 行：把桶名也写进 env.yaml，这样每周重新授权时不会把它覆盖掉
 
 没有设置存储桶时，服务器会把洞察暂存在内存里，实例重启后就没了，所以要尽快设置。
