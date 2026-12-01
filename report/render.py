@@ -6,7 +6,7 @@ import datetime as dt
 import html
 import json
 
-from . import insights as insights_mod
+from . import facts as facts_mod
 from .metrics import fmt_dur
 
 WEEKDAY = "一二三四五六日"
@@ -45,18 +45,64 @@ SOURCES = ("方法与出处：SRI 公式来自 sleepreg（Windred 等，Sleep 20
 TODAY_TAG = {"today": "今天", "steps": "最近一天", "vo2": "最新", "hr3": "昨晚"}
 
 
-def _card(key: str, data: dict) -> str:
-    """怎么看 (collapsed) + the three insight parts: 昨晚/今天 · 趋势 · 留意."""
-    parts = data.get(key) or {}
+SRC_BADGE = {"ai": "AI 洞察 · 已审核", "template": "规则模板", "stale": "数据在 AI 洞察生成后有更新，先显示规则模板"}
+
+
+def pick_insights(fx: dict, ai: dict | None) -> dict[str, tuple[dict, str]]:
+    """For each section: the parts to show and where they came from. An AI section is
+    used only while that section's facts are unchanged since it was written."""
+    out = {}
+    ai_secs = dict((ai or {}).get("sections") or {})
+    if (ai or {}).get("top"):
+        ai_secs["top"] = ai["top"]
+    versions = (ai or {}).get("section_versions") or {}
+    for key, sec in fx["sections"].items():
+        if key in ai_secs and versions.get(key) == sec["version"]:
+            out[key] = (ai_secs[key], "ai")
+        elif key in ai_secs:
+            out[key] = (sec["template"], "stale")
+        else:
+            out[key] = (sec["template"], "template")
+    return out
+
+
+def _card(key: str, chosen: dict) -> str:
+    """怎么看 (collapsed) + 昨晚/今天 · 趋势 · 留意 + optional 详细 (collapsed) + source."""
+    parts, src = chosen[key]
     rows = f'<details><summary><span class="tg how">怎么看</span>点开看这张图怎么读</summary><p>{html.escape(HOW[key])}</p></details>'
     for k, tag, cls in (("today", TODAY_TAG.get(key, "昨晚"), "fact"), ("trend", "趋势", "trend"), ("watch", "留意", "watch")):
         if parts.get(k):
             rows += f'<p><span class="tg {cls}">{tag}</span>{html.escape(parts[k])}</p>'
+    if parts.get("detail"):
+        rows += f'<details class="more"><summary>详细分析</summary><p>{html.escape(parts["detail"])}</p></details>'
+    rows += f'<div class="src-tag {src}">{SRC_BADGE[src]}</div>'
     return f'<div class="ins">{rows}</div>'
 
 
-def render_html(rep: dict) -> str:
-    ins = insights_mod.build(rep)
+def _top(rep: dict, chosen: dict) -> str:
+    parts, src = chosen["top"]
+    if src != "ai":
+        ch = rep.get("changes") or {}
+        lines = ([f"新出现：{c['label']}（{c['detail']}）" for c in ch.get("new", [])]
+                 + [f"已恢复：{c['label']}" for c in ch.get("resolved", [])]
+                 + [f"持续中：{c['label']}（第 {c['days']} 天）" for c in ch.get("persisting", [])])
+        parts = {"summary": "；".join(lines) + "。" if lines else "和最近一样，没有新变化。"}
+    body = f'<p>{html.escape(parts.get("summary", ""))}</p>'
+    if parts.get("detail"):
+        body += f'<details class="more"><summary>详细分析</summary><p>{html.escape(parts["detail"])}</p></details>'
+    return f'<div class="top"><div class="top-h">今日重点</div>{body}<div class="src-tag {src}">{SRC_BADGE[src]}</div></div>'
+
+
+def render_html(rep: dict, ai: dict | None = None) -> str:
+    """ai: today's stored AI insights (written via save_insights), or None."""
+    fx = facts_mod.build(rep)
+    ins = pick_insights(fx, ai)
+    if ai and ai.get("saved_at"):
+        t = dt.datetime.fromisoformat(ai["saved_at"])
+        n_ai = sum(src == "ai" for _, src in ins.values())
+        ai_line = f"AI 洞察更新于 {t:%H:%M}（{n_ai}/{len(ins)} 段由 AI 撰写并通过审核，其余为规则模板）"
+    else:
+        ai_line = "今天的 AI 洞察还没有生成，下面暂时显示规则模板"
     s, ln = rep["summary"], rep["last_night"]
     today = dt.date.fromisoformat(rep["generated_for"])
     head = f"{today.month} 月 {today.day} 日（周{WEEKDAY[today.weekday()]}）"
@@ -90,7 +136,8 @@ def render_html(rep: dict) -> str:
                                                  "light", "tail", "stages", "hrv", "rhr")} | {"score": r["score"]["overall"]}
                              for r in rep["nights"]], "series": rep["series"], "today": td}, ensure_ascii=False).replace("</", "<\\/")
     return (TEMPLATE.replace("__HEAD__", html.escape(head))
-            .replace("__COVER__", html.escape(f"统计最近 {rep['window_days']} 天 · {rep['coverage']['nights']} 晚有睡眠记录 · 打开页面时实时生成 · 趋势图可左右滑动看更早的数据"))
+            .replace("__COVER__", html.escape(f"统计最近 {rep['window_days']} 天 · {rep['coverage']['nights']} 晚有睡眠记录 · 数字和图表打开时实时生成 · 趋势图可左右滑动看更早的数据"))
+            .replace("__AILINE__", html.escape(ai_line)).replace("__TOP__", _top(rep, ins))
             .replace("__KPIS__", kpi_html).replace("__FLAGS__", flags).replace("__ALERT__", " alert" if alert else "").replace("__HR3__", hr3_html)
             .replace("__I_HR3__", _card("hr3", ins)).replace("__I_TODAY__", _card("today", ins))
             .replace("__VO2__", vo2_html).replace("__I_VO2__", _card("vo2", ins))
@@ -125,13 +172,20 @@ h1{font-size:22px;font-weight:500;margin:0}.cover{font-size:12px;color:var(--mut
 details summary{cursor:pointer;color:var(--muted);list-style:none;margin-bottom:4px}details summary::-webkit-details-marker{display:none}
 .flags.alert{background:#fcebeb;color:#791f1f;border:1px solid #e24b4a}
 @media (prefers-color-scheme:dark){.flags.alert{background:#501313;color:#f7c1c1}}
+.ailine{font-size:12px;color:var(--muted);margin:10px 0 0}
+.top{border:0.5px solid var(--line);border-radius:12px;padding:10px 14px;margin-top:10px;font-size:14px}.top p{margin:4px 0}
+.top-h{font-size:13px;font-weight:500;color:var(--ink2)}
+.src-tag{font-size:11px;color:var(--muted);margin-top:6px}.src-tag.stale{color:var(--warn)}
+details.more summary{font-size:12px;color:var(--acc);margin-top:4px}
 .flags{background:var(--warn-bg);color:var(--warn);border-radius:12px;padding:10px 14px;margin-top:12px;font-size:13px}.flags p{margin:0}
 select{font:inherit;padding:6px 8px;border-radius:8px;border:0.5px solid var(--line);background:var(--card);color:var(--ink);flex:1}
 .src{font-size:11px;color:var(--muted);margin-top:32px}
 </style></head><body><main>
 <h1>每日健康报告 · __HEAD__</h1><div class="cover">__COVER__</div>
 <div class="grid">__KPIS__</div>
+<div class="ailine">__AILINE__</div>
 <div class="flags__ALERT__">__FLAGS__</div>
+__TOP__
 
 <div class="sec">昨晚心率</div>
 <div class="grid3">__HR3__</div>__I_HR3__
