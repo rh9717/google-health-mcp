@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report import metrics  # noqa: E402
+from report import insights  # noqa: E402
 from report.render import render_html  # noqa: E402
 from report.web import with_report  # noqa: E402
 
@@ -165,6 +166,57 @@ class DisplayRules(unittest.TestCase):
         self.assertNotRegex(page.split("<script>")[0], r"\d h[；，。（）]")   # no "7.5 h" style durations
 
 
+class IllnessAndSummaries(unittest.TestCase):
+    def series(self, base, last, n=20):
+        out = {TODAY - dt.timedelta(days=i): base + (0.5 if i % 2 else -0.5) for i in range(3, 3 + n)}
+        out[TODAY] = last
+        return out
+
+    def test_two_signals_raise_level(self):
+        ill = metrics.illness_check(self.series(62, 68), self.series(56, 57), self.series(35, 26),
+                                    self.series(14, 15.5), {TODAY: 0.2}, TODAY)
+        self.assertEqual({s["key"] for s in ill["signals"]}, {"rhr", "hrv", "rr"})
+        self.assertEqual(ill["level"], 3)
+
+    def test_normal_night_has_no_signal(self):
+        ill = metrics.illness_check(self.series(62, 62.5), self.series(56, 56), self.series(35, 34),
+                                    self.series(14, 14.2), {TODAY: 0.1}, TODAY)
+        self.assertEqual(ill["level"], 0)
+        self.assertEqual(len(ill["checked"]), 5)
+
+    def test_short_baseline_is_not_checked(self):
+        ill = metrics.illness_check(self.series(62, 80, n=3), {}, {}, {}, {}, TODAY)
+        self.assertEqual((ill["level"], ill["checked"]), (0, []))
+
+    def test_alert_flag_and_page(self):
+        raw = ReportAndPage().raw()
+        raw["rhr"] = daily("dailyRestingHeartRate", "beatsPerMinute",
+                           {d: str(62 + (i % 2) - (0 if d != TODAY else -8)) for i, d in enumerate(DAYS)})
+        raw["rr"] = daily("dailyRespiratoryRate", "breathsPerMinute",
+                          {d: (14.0 + (i % 2) * 0.2 if d != TODAY else 16.0) for i, d in enumerate(DAYS)})
+        rep = metrics.build_report(raw, TODAY, 14)
+        self.assertGreaterEqual(rep["illness"]["level"], 2)
+        self.assertTrue(rep["flags"][0].startswith("【可能的生病早期信号】"))
+        self.assertIn('class="flags alert"', render_html(rep))
+
+    def test_period_summaries(self):
+        rep = metrics.build_report(ReportAndPage().raw(), TODAY, 14)
+        wk = rep["periods"]["week"]
+        self.assertEqual(wk["current"]["from"], "2026-12-14")          # TODAY is a Monday
+        self.assertEqual(wk["previous"]["nights"], 7)
+        self.assertEqual(wk["previous"]["steps_mean"], 9000)
+        self.assertEqual(rep["periods"]["month"]["previous"]["from"], "2026-11-01")
+
+    def test_every_chart_gets_three_part_insights(self):
+        rep = metrics.build_report(ReportAndPage().raw(), TODAY, 14)
+        ins = insights.build(rep)
+        for key in ("duration", "window", "stages", "hrv", "rhr", "rr", "temp", "steps"):
+            self.assertTrue(ins[key]["today"] and ins[key]["trend"] and ins[key]["watch"], key)
+        page = render_html(rep)
+        for tag in ("昨晚</span>", "趋势</span>", "留意</span>", 'class="sx"'):
+            self.assertIn(tag, page)
+
+
 class ReportRoute(unittest.TestCase):
     def call(self, path, method="GET", make=lambda: "<html>ok</html>"):
         async def inner(scope, receive, send):
@@ -203,3 +255,57 @@ class ReportRoute(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ServerChain(unittest.TestCase):
+    """Import the real server with its network libraries stubbed, feed synthetic API
+    responses into the fetch helpers, and run the report tools end to end."""
+
+    @classmethod
+    def setUpClass(cls):
+        import types
+
+        def mod(name, **attrs):
+            m = types.ModuleType(name)
+            m.__dict__.update(attrs)
+            sys.modules.setdefault(name, m)
+
+        class FastMCP:
+            def __init__(self, *a, **k):
+                pass
+
+            def tool(self):
+                return lambda f: f
+        mod("httpx", Client=object)
+        for name in ("google", "google.auth", "google.auth.transport", "google.oauth2", "mcp", "mcp.server"):
+            mod(name)
+        mod("google.auth.transport.requests", Request=object)
+        mod("google.oauth2.credentials", Credentials=object)
+        mod("mcp.server.fastmcp", FastMCP=FastMCP)
+        mod("mcp.server.transport_security", TransportSecuritySettings=lambda **k: None)
+        import google_health_mcp as srv
+        cls.srv = srv
+        raw = ReportAndPage().raw()
+        by_type = {"sleep": raw["sleep"], "daily-heart-rate-variability": raw["hrv"],
+                   "daily-resting-heart-rate": raw["rhr"], "daily-respiratory-rate": raw["rr"],
+                   "daily-sleep-temperature-derivations": raw["temp"]}
+        srv._points = lambda t, days: by_type.get(t, [])
+        srv._daily_rollup = lambda t, a, b: raw["steps"] if t == "steps" else []
+        srv._timeline = lambda t, a, b, w: [{"start": "2026-12-14 08:00", "steps": {"countSum": "500"}}]
+        n = metrics.parse_nights(raw["sleep"])[-1]
+        srv._heart_rate_between = lambda a, b: [
+            {"heartRate": {"sampleTime": {"physicalTime": _iso(n["start"] + dt.timedelta(minutes=m))}, "beatsPerMinute": v}}
+            for m, v in ((30, "58"), (200, "51"))]
+        srv._today = lambda: TODAY
+        srv._report_cache.clear()
+
+    def test_tools_and_page(self):
+        rep = json.loads(self.srv.get_daily_report(30))
+        self.assertEqual(rep["sleep_hr"]["min"], 51)
+        self.assertIn("watch", rep["insights"]["duration"])
+        week = json.loads(self.srv.get_period_summary("week"))
+        self.assertIn("previous_4_weeks_avg", week)
+        self.assertIn("error", json.loads(self.srv.get_period_summary("year")))
+        hr = json.loads(self.srv.get_sleep_heart_rate())
+        self.assertEqual((hr["min"], hr["count"]), (51, 2))
+        self.assertIn("睡眠最低心率", self.srv.report_page_html())

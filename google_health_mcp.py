@@ -37,6 +37,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from report import metrics
+from report import insights
 from report.render import render_html
 from report.web import with_report
 
@@ -396,22 +397,23 @@ def _report(window_days: int = REPORT_WINDOW_DAYS) -> dict:
         if hit and time.time() - hit[0] < REPORT_CACHE_SECONDS:
             return hit[1]
         today = _today()
-        hrv_days = window_days + metrics.HRV_RANGE_DAYS + metrics.HRV_BASELINE_DAYS
+        hist = max(metrics.HISTORY_DAYS, window_days)          # charts scroll back this far
+        hrv_days = max(hist, window_days + metrics.HRV_RANGE_DAYS + metrics.HRV_BASELINE_DAYS)
         raw: dict[str, Any] = {}
-        for key, data_type, days in (("sleep", "sleep", window_days + 1),
+        for key, data_type, days in (("sleep", "sleep", hist + 1),
                                      ("hrv", "daily-heart-rate-variability", hrv_days),
-                                     ("rhr", "daily-resting-heart-rate", window_days),
-                                     ("rr", "daily-respiratory-rate", window_days),
-                                     ("temp", "daily-sleep-temperature-derivations", window_days),
-                                     ("spo2", "daily-oxygen-saturation", window_days),
-                                     ("vo2", "daily-vo2-max", window_days)):
+                                     ("rhr", "daily-resting-heart-rate", hist),
+                                     ("rr", "daily-respiratory-rate", hist),
+                                     ("temp", "daily-sleep-temperature-derivations", hist),
+                                     ("spo2", "daily-oxygen-saturation", hist),
+                                     ("vo2", "daily-vo2-max", hist)):
             try:
                 raw[key] = _points(data_type, days)
             except Exception as exc:          # one missing type must not break the report
                 print(f"report: {data_type} failed: {exc!r}", flush=True)
                 raw[key] = []
         try:
-            raw["steps"] = _daily_rollup("steps", today - dt.timedelta(days=window_days), today + dt.timedelta(days=1))
+            raw["steps"] = _daily_rollup("steps", today - dt.timedelta(days=hist), today + dt.timedelta(days=1))
         except Exception as exc:
             print(f"report: steps failed: {exc!r}", flush=True)
             raw["steps"] = []
@@ -447,14 +449,29 @@ def get_daily_report(days: int = REPORT_WINDOW_DAYS) -> str:
     days = max(7, min(int(days), 60))
     rep = _report(days)
     out = {k: rep[k] for k in ("generated_for", "coverage", "hrv_status", "resilience", "summary", "flags",
-                               "constants", "today", "sleep_hr")}
+                               "constants", "today", "sleep_hr", "illness")}
     if rep["last_night"]:
         out["last_night"] = {k: v for k, v in rep["last_night"].items() if k != "stages"}
     out["last_7_nights"] = [{k: r[k] for k in ("date", "bed", "up", "tst_min", "eff", "awake", "tail", "deep", "rem",
                                                "hrv", "rhr", "nrem")}
                             | {"score": r["score"].get("overall")} for r in rep["nights"][-7:]]
     out["last_7_days"] = {k: v[-7:] for k, v in rep["series"].items()}
+    out["insights"] = insights.build(rep)
     return json.dumps(out, ensure_ascii=False, default=str)
+
+
+@mcp.tool()
+def get_period_summary(period: str = "week") -> str:
+    """Weekly or monthly health summary computed on the server. period="week": this week
+    (Monday to today) vs last week vs the average of the 4 weeks before. period="month":
+    this month so far vs last month. Includes sleep duration (minutes; show as X小时Y分钟),
+    nights under 7 h, bedtime, sleep regularity (SRI), deep/REM share, HRV, resting HR
+    (Fitbit daily estimate), sleeping HR (non-REM average), respiratory rate, skin
+    temperature deviation, steps and days reaching 10,000."""
+    if period not in ("week", "month"):
+        return json.dumps({"error": 'period must be "week" or "month"'})
+    rep = _report()
+    return json.dumps(rep["periods"][period] | {"illness_today": rep["illness"]}, ensure_ascii=False, default=str)
 
 
 if __name__ == "__main__":

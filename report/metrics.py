@@ -35,6 +35,19 @@ HRV_RANGE_MIN = 14               # fewer earlier nights -> no normal range yet
 HRV_RANGE_SD = 0.75              # normal range = mean(ln HRV) +/- 0.75 SD (HRV4Training-style)
 TEMP_FLAG_C = 0.7                # deviation from the band's own baseline worth noting
 MIDNIGHT_WAKE_MIN = 5            # awakenings shorter than this are ignored
+HISTORY_DAYS = 90                # charts keep this much history (scroll left to see it)
+
+# Early-illness check (a transparent heuristic, NOT a validated diagnostic): studies of
+# consumer wearables found infections often raise resting / sleeping heart rate and
+# respiratory rate and lower HRV, sometimes before symptoms (Natarajan et al. npj Digit
+# Med 2020; Grzesiak et al. JAMA Netw Open 2021; Mishra et al. Nat Biomed Eng 2020).
+# Each metric is compared with the user's own baseline: the 28 days ending 3 days before.
+ILL_BASE_DAYS = 28
+ILL_SKIP_DAYS = 2
+ILL_MIN_POINTS = 7
+ILL_SD = 1.5                     # deviation must also exceed 1.5 x the baseline's SD
+ILL_MIN = {"rhr": 3.0, "nrem": 3.0, "rr": 1.0, "hrv_ln": math.log(1 / 0.85)}   # >= 3 bpm, >= 1 brpm, >= 15 % lower
+ILL_TEMP_C = 0.5                 # Fitbit's own temperature deviation
 
 STAGE_CODE = {"AWAKE": 0, "REM": 1, "LIGHT": 2, "DEEP": 3}
 _OW_STAGE = {0: "awake", 1: "rem", 2: "light", 3: "deep"}
@@ -282,11 +295,97 @@ def _mean(xs):
     return round(st.mean(xs), 2) if xs else None
 
 
+def _ill_base(series: dict[dt.date, float], day: dt.date) -> list[float]:
+    lo = day - dt.timedelta(days=ILL_BASE_DAYS + ILL_SKIP_DAYS)
+    hi = day - dt.timedelta(days=ILL_SKIP_DAYS)
+    return [v for d, v in series.items() if lo <= d < hi]
+
+
+def illness_check(rhr: dict, nrem: dict, hrv: dict, rr: dict, temp: dict, day: dt.date) -> dict:
+    """Which recovery metrics on `day` deviate from the personal baseline in the direction
+    infections usually push them. level = number of such signals."""
+    signals, checked = [], []
+
+    def up(key, label, series, unit):
+        v, base = series.get(day), _ill_base(series, day)
+        if v is None or len(base) < ILL_MIN_POINTS:
+            return
+        checked.append(key)
+        m, sd = st.mean(base), st.pstdev(base)
+        if v - m >= max(ILL_MIN[key], ILL_SD * sd):
+            signals.append({"key": key, "text": f"{label} {v:g}{unit}，比你的基线 {m:.1f}{unit} 高 {v - m:.1f}{unit}"})
+
+    up("rhr", "静息心率（Fitbit 每日估算）", rhr, " bpm")
+    up("nrem", "睡眠心率（非 REM 平均）", nrem, " bpm")
+    up("rr", "呼吸频率", rr, " 次/分")
+    v, base = hrv.get(day), [x for x in _ill_base(hrv, day) if x > 0]
+    if v and len(base) >= ILL_MIN_POINTS:
+        checked.append("hrv")
+        lb = [math.log(x) for x in base]
+        m, sd = st.mean(lb), st.pstdev(lb)
+        if m - math.log(v) >= max(ILL_MIN["hrv_ln"], ILL_SD * sd):
+            signals.append({"key": "hrv", "text": f"HRV {v:g} ms，比你的基线 {math.exp(m):.1f} ms 低 {100 * (1 - v / math.exp(m)):.0f}%"})
+    t = temp.get(day)
+    if t is not None:
+        checked.append("temp")
+        if t >= ILL_TEMP_C:
+            signals.append({"key": "temp", "text": f"夜间体温比平常高 {t:+.2f}°C"})
+    return {"day": day.isoformat(), "level": len(signals), "signals": signals, "checked": checked}
+
+
+# ── weekly / monthly summaries ───────────────────────────────────────────────
+def _period_stats(nights: list[dict], rows: list[dict], ser: dict[str, dict], a: dt.date, b: dt.date) -> dict:
+    """Averages over wake-up / calendar dates a..b (inclusive)."""
+    rs = [r for r in rows if a.isoformat() <= r["date"] <= b.isoformat()]
+    ns = [n for n in nights if a <= n["wake"] <= b]
+    pick = lambda k: [v for d, v in ser[k].items() if a <= d <= b]
+    steps = [v for v in pick("steps") if v >= LOW_STEPS_NO_DEVICE]
+    tot = [r["deep"] + r["rem"] + r["light"] for r in rs]
+    clock = lambda m: ((m + 720) % 1440) - 720            # minutes from midnight, -720..720
+    return {
+        "from": a.isoformat(), "to": b.isoformat(), "days": (b - a).days + 1, "nights": len(rs),
+        "tst_mean_min": _mean([r["tst_min"] for r in rs]),
+        "nights_under_target": sum(r["tst_min"] < SLEEP_TARGET_H * 60 for r in rs),
+        "bed_median_min": st.median([clock(r["bed_min"]) for r in rs]) if rs else None,
+        "sri": sri(ns)[0] if len(ns) > 1 else None,
+        "deep_pct": _mean([100 * r["deep"] / t for r, t in zip(rs, tot) if t]),
+        "rem_pct": _mean([100 * r["rem"] / t for r, t in zip(rs, tot) if t]),
+        "tail_mean_min": _mean([r["tail"] for r in rs]),
+        "hrv_mean": _mean(pick("hrv")), "rhr_mean": _mean(pick("rhr")), "nrem_mean": _mean(pick("nrem")),
+        "rr_mean": _mean(pick("rr")), "temp_mean": _mean(pick("temp")),
+        "steps_mean": round(st.mean(steps)) if steps else None, "steps_days": len(steps),
+        "steps_days_ge_goal": sum(v >= STEP_GOAL for v in steps),
+    }
+
+
+def period_summaries(nights: list[dict], rows: list[dict], ser: dict[str, dict], today: dt.date) -> dict:
+    mon = today - dt.timedelta(days=today.weekday())
+    weeks_before = [_period_stats(nights, rows, ser, mon - dt.timedelta(days=7 * k), mon - dt.timedelta(days=7 * k - 6))
+                    for k in range(1, 5)]
+    first = today.replace(day=1)
+    prev_last = first - dt.timedelta(days=1)
+
+    def avg4(key):
+        return _mean([w[key] for w in weeks_before])
+    return {
+        "week": {"current": _period_stats(nights, rows, ser, mon, today), "previous": weeks_before[0],
+                 "previous_4_weeks_avg": {k: avg4(k) for k in ("tst_mean_min", "nights_under_target", "sri", "deep_pct",
+                                                               "rem_pct", "hrv_mean", "rhr_mean", "nrem_mean", "rr_mean",
+                                                               "steps_mean", "steps_days_ge_goal")},
+                 "week_starts_on": "Monday"},
+        "month": {"current": _period_stats(nights, rows, ser, first, today),
+                  "previous": _period_stats(nights, rows, ser, prev_last.replace(day=1), prev_last)},
+    }
+
+
 # ── report assembly ──────────────────────────────────────────────────────────
-def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> dict:
-    """raw: API JSON lists keyed sleep / hrv / rhr / rr / temp / spo2 / steps."""
+def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30,
+                 history_days: int = HISTORY_DAYS) -> dict:
+    """raw: API JSON lists keyed sleep / hrv / rhr / rr / temp / spo2 / steps (+ timeline,
+    sleep_hr, vo2). Summary numbers cover window_days; charts keep history_days."""
     nights_all = parse_nights(raw.get("sleep", []))
     start = today - dt.timedelta(days=window_days)
+    hist_start = today - dt.timedelta(days=max(history_days, window_days))
     nights = [n for n in nights_all if n["wake"] > start]
     hrv = daily_values(raw.get("hrv", []), "dailyHeartRateVariability", "averageHeartRateVariabilityMilliseconds")
     rhr = daily_values(raw.get("rhr", []), "dailyRestingHeartRate", "beatsPerMinute")
@@ -299,12 +398,12 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
     steps = rollup_values(raw.get("steps", []), "steps", "countSum")
     temp = {d: round(tnight[d] - tbase[d], 2) for d in tnight if d in tbase}
 
-    rows = []
+    rows_all = []
     for i, n in enumerate(nights_all):
-        if n["wake"] <= start:
+        if n["wake"] <= hist_start:
             continue
         sc = ow_sleep_score(nights_all, i)
-        rows.append(dict(
+        rows_all.append(dict(
             date=n["wake"].isoformat(), dow=n["wake"].weekday(), bed=n["start"].strftime("%H:%M"),
             up=n["end"].strftime("%H:%M"), bed_min=n["start"].hour * 60 + n["start"].minute,
             tst_h=round(n["tst"] / 60, 2), tst_min=n["tst"], eff=n["eff"], awake=n["awake"], deep=n["deep"], rem=n["rem"],
@@ -313,6 +412,7 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
             hrv=hrv.get(n["wake"]), rhr=rhr.get(n["wake"]), nrem=nrem.get(n["wake"]),
         ))
 
+    rows = [r for r in rows_all if r["date"] > start.isoformat()]
     last = rows[-1] if rows else None
     last_date = nights[-1]["wake"] if nights else None
     sri_all, sri_pairs = sri(nights)
@@ -324,7 +424,7 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
     carried = [v for v in step_days.values() if v >= LOW_STEPS_NO_DEVICE]
 
     def series(m: dict) -> list:
-        return [[d.isoformat(), v] for d, v in sorted(m.items()) if start < d <= today]
+        return [[d.isoformat(), v] for d, v in sorted(m.items()) if hist_start < d <= today]
 
     report = {
         "generated_for": today.isoformat(), "window_days": window_days,
@@ -332,6 +432,11 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
                      "last_night_is_today": last_date == today if last_date else False},
         "last_night": last,
         "hrv_status": hrv_status(hrv, last_date) if last_date else None,
+        "hrv_status_week_ago": hrv_status(hrv, last_date - dt.timedelta(days=7)) if last_date else None,
+        "illness": illness_check(rhr, nrem, hrv, rr, temp, last_date) if last_date else None,
+        "illness_prev": illness_check(rhr, nrem, hrv, rr, temp, last_date - dt.timedelta(days=1)) if last_date else None,
+        "periods": period_summaries(nights_all, rows_all, {"hrv": hrv, "rhr": rhr, "nrem": nrem, "rr": rr, "temp": temp,
+                                                           "steps": steps}, today),
         "resilience": resilience(hrv, last_date) if last_date else None,
         "summary": {
             "tst_mean_h": _mean([r["tst_h"] for r in rows]),
@@ -358,7 +463,7 @@ def build_report(raw: dict[str, Any], today: dt.date, window_days: int = 30) -> 
                   "remaining": max(STEP_GOAL - steps.get(today, 0), 0),
                   "cumulative": cumulative_steps(raw.get("timeline", []))},
         "sleep_hr": raw.get("sleep_hr"),
-        "nights": rows,
+        "nights": rows_all,
         "constants": {"sleep_target_h": SLEEP_TARGET_H, "steps_targets": list(STEPS_TARGETS),
                       "temp_flag_c": TEMP_FLAG_C, "hrv_range_sd": HRV_RANGE_SD, "hrv_range_days": HRV_RANGE_DAYS},
     }
@@ -381,6 +486,13 @@ def _flags(rep: dict, temp: dict, rhr: dict) -> list[str]:
     recent = sorted(temp.items())[-3:]
     if len(recent) == 3 and all(v >= TEMP_FLAG_C for _, v in recent):
         out.append("夜间体温已连续 3 晚高于平常值 0.7°C 以上，如果同时心率偏高，留意是不是快生病了。")
+    ill, prev = rep.get("illness") or {}, rep.get("illness_prev") or {}
+    if ill.get("level", 0) >= 2:
+        again = "，前一晚也有类似情况" if prev.get("level", 0) >= 2 else ""
+        out.insert(0, "【可能的生病早期信号】" + "；".join(x["text"] for x in ill["signals"]) + again +
+                   "。手环研究发现，感冒、流感等感染常在出现症状前就让心率、呼吸频率升高、HRV 下降。"
+                   "饮酒、睡前吃得晚、剧烈运动、压力大或月经周期也会造成类似变化。今天可以多休息、多喝水，"
+                   "留意喉咙痛、发烧、乏力等症状。这只是提示，不是诊断。")
     hs = rep["hrv_status"] or {}
     if hs.get("state") == "below":
         out.append("HRV 7 天基线低于你的正常范围：最近恢复不足，压力、睡眠不足、饮酒或生病都可能导致。")
